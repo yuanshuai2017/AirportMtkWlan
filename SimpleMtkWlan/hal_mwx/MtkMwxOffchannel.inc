@@ -122,7 +122,7 @@ struct MwxVisitRadio {
         const u_int freeBefore = sc->sc_txwi.mt_nfree;
         sent = mwx_send_null_pm(sc, 1) == 0;
         sc->sc_offchan_tag_pm = false;
-        const auto end = now() + 8000;
+        const auto end = now() + 25000;
         int err = EIO;
         u_int lastFree = freeBefore;
         uint64_t settledAt = 0;

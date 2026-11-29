@@ -163,14 +163,16 @@ struct State {
         away = target;
         phase = Phase::Entering;
         radio.changed();
-        uint64_t retryUS = 100000;
+        uint64_t retryUS = 25000;
         bool pmSent = false;
+        bool moved = false;
         int error = radio.drain();
         if (!error && !cancelled) {
             error = radio.pm1(pmSent);
             if (error) ++pmFail;
         }
         if (!error && !cancelled && radio.now() < visitEnd) {
+            moved = true;
             const uint32_t filter = radio.filter();
             const Channel visitChannel{target, 0, target};
             const bool crossBand = (base.primary <= 14) != (target <= 14);
@@ -209,11 +211,12 @@ struct State {
             }
             returnTime.record(radio.now() - start);
         }
-        homeSince = radio.now();
+        const auto finished = radio.now();
+        if (moved) homeSince = finished;
         if (error) {
             ++fails;
             if (!paused) lastErr = uint32_t(error);
-            retryAfter = homeSince + retryUS;
+            retryAfter = finished + retryUS;
         }
         phase = Phase::Home;
         away = 0;

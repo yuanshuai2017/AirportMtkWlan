@@ -485,16 +485,18 @@ int main() {
     }
     for (bool missing : {false,true}) {
         sim = {}; mwx_softc sc; sim.noAck = missing; sim.pmAck = false;
+        sc.sc_offchan.homeSince = 12345;
         visit(sc,149);
         assert(sim.commands.empty() && sc.sc_offchan.pmFail == 1 && sim.nulls[0] == 1);
-        assert(sim.now == (missing ? 1008000 : 1000000));
+        assert(sim.now == (missing ? 1025000 : 1000000));
         assert(sc.sc_offchan.lastErr == unsigned(missing ? ETIMEDOUT : EIO));
-        assert(sc.sc_offchan.retryAfter == sim.now + 100000);
+        assert(sc.sc_offchan.retryAfter == sim.now + 25000);
+        assert(sc.sc_offchan.homeSince == 12345);
     }
     sim = {}; mwx_softc busy;
     busy.sc_awdl_completions.dataInFlight = 1; visit(busy,149);
     assert(sim.commands.empty() && !sim.nulls[1] && sim.now == 1005000);
-    assert(busy.sc_offchan.lastErr == EBUSY && busy.sc_offchan.retryAfter == sim.now + 100000);
+    assert(busy.sc_offchan.lastErr == EBUSY && busy.sc_offchan.retryAfter == sim.now + 25000);
     sim = {}; mwx_softc returning;
     MwxVisitRadio drain{&returning};
     returning.sc_offchan.phase = Phase::Leaving;
@@ -519,7 +521,7 @@ int main() {
     MwxVisitRadio pm{&leaked};
     assert(!pm.pm1(sent) && sent && sim.now == 1002000);
     leaked.sc_awdl_completions.dataInFlight = 1;
-    assert(pm.pm1(sent) == ETIMEDOUT && sim.now == 1010000);
+    assert(pm.pm1(sent) == ETIMEDOUT && sim.now == 1027000);
     sim = {}; mwx_softc failed; sim.errors = {ETIMEDOUT,0}; visit(failed,149);
     assert(failed.sc_offchan.enterTime.maximum == 500000 && failed.sc_offchan_late_mask == 2);
     assert(sim.commands.size() == 2 && sim.timing == std::vector<int>({149,157}) && sim.nulls[0]);
