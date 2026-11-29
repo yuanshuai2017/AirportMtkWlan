@@ -64,7 +64,8 @@ struct Command { int cmd, seq; uint8_t bytes[76]; };
 struct Simulation {
     uint64_t now = 1000000, moveUS = 457;
     uint32_t savedFilter = UINT32_MAX, rf = savedFilter;
-    bool retainPmSlot = false;
+    bool retainPmSlot = false, expectOpen = false;
+    std::vector<uint32_t> returnFilters;
     unsigned nulls[2]{}, resumes = 0, waits = 0;
     bool pmAck = true, noAck = false, preempt = false;
     std::vector<int> errors, timing, channels;
@@ -75,10 +76,12 @@ uint64_t mwx_now_us() { return sim.now; }
 int ieee80211_mhz2ieee(int freq, int) { return freq == 2437 ? 6 : (freq - 5000)/5; }
 int ieee80211_chan2ieee(Ic *, ieee80211_channel *c) { return ieee80211_mhz2ieee(c->ic_freq,0); }
 void mwx_node_chan_width(Node *, uint8_t *w, uint8_t *c) { *w = CMD_CBW_80MHZ; *c = 155; }
-int mwx_mcu_send_msg(mwx_softc *, int cmd, void *bytes, size_t size, int *seq) {
+int mwx_mcu_send_msg(mwx_softc *sc, int cmd, void *bytes, size_t size, int *seq) {
     assert(size == 76);
     *seq = int(sim.commands.size()) + 1;
     Command c{cmd,*seq,{}}; memcpy(c.bytes,bytes,size); sim.commands.push_back(c);
+    if (sc->sc_offchan.phase == Phase::Leaving && cmd == MCU_EXT_CMD_CHANNEL_SWITCH)
+        sim.returnFilters.push_back(sim.rf);
     sim.rf = 0;
     return 0;
 }
@@ -114,7 +117,8 @@ void mt7921_mac_set_timing(mwx_softc *, uint8_t ch) {
     constexpr auto bits = MT_WF_RFCR_DROP_OTHER_BSS | MT_WF_RFCR_DROP_A3_BSSID |
         MT_WF_RFCR_DROP_A3_MAC | MT_WF_RFCR_DROP_A2_BSSID | MT_WF_RFCR_DROP_MCAST | MT_WF_RFCR_DROP_BCAST |
         MT_WF_RFCR_DROP_MCAST_FILTERED;
-    assert(sim.rf == (sim.savedFilter & ~bits));
+    const auto visitBit = sim.expectOpen && ch == 149 ? MT_WF_RFCR_DROP_OTHER_UC : 0;
+    assert(sim.rf == (sim.savedFilter & ~(bits | visitBit)));
     sim.timing.push_back(ch);
 }
 void ifq_set_oactive(int *q) { *q = 1; }
@@ -206,6 +210,42 @@ static void visit(mwx_softc &sc, uint8_t target, uint64_t remaining = 150000) {
     const auto resumes = sim.resumes;
     sc.sc_offchan.visit(radio,{157,CMD_CBW_80MHZ,155},{target,sim.now+remaining,60,250,false});
     assert(sc.sc_offchan.phase == Phase::Home && sim.resumes == resumes + 1 && !sc.sc_ic.ic_if.if_snd);
+}
+static void visitFilter() {
+    for (bool open : {false, true}) {
+        for (bool initiallySet : {false, true}) {
+            for (int error : {0, ETIMEDOUT}) {
+                sim = {};
+                mwx_softc sc;
+                sc.sc_offchan.openUnicast = open;
+                if (!initiallySet) sim.savedFilter = sim.rf &= ~MT_WF_RFCR_DROP_OTHER_UC;
+                sim.errors = {error, ETIMEDOUT, 0};
+                sim.preempt = true;
+                sim.expectOpen = open && !error;
+                visit(sc,149);
+                assert(sim.returnFilters.size() == 2);
+                for (uint32_t rf : sim.returnFilters)
+                    assert(bool(rf & MT_WF_RFCR_DROP_OTHER_UC) == initiallySet);
+                assert(bool(sim.rf & MT_WF_RFCR_DROP_OTHER_UC) == initiallySet);
+                assert(!(sc.sc_offchan_filter_bits & MT_WF_RFCR_DROP_OTHER_UC));
+            }
+        }
+    }
+    mwx_softc sc;
+    auto &v = sc.sc_offchan;
+    v.away = 149;
+    uint8_t frame[10]{};
+    for (auto phase : {Phase::Entering, Phase::Away, Phase::Leaving, Phase::Home}) {
+        v.phase = phase;
+        memcpy(frame + 4, sc.sc_awdl_mac, 6);
+        assert(!v.foreignReceiver(149, frame, sizeof(frame), sc.sc_awdl_mac));
+        frame[9] ^= 1;
+        assert(v.foreignReceiver(149, frame, sizeof(frame), sc.sc_awdl_mac) == (phase != Phase::Home));
+        assert(!v.foreignReceiver(157, frame, sizeof(frame), sc.sc_awdl_mac));
+        frame[4] |= 1;
+        assert(!v.foreignReceiver(149, frame, sizeof(frame), sc.sc_awdl_mac));
+    }
+    sim = {};
 }
 static void adaptivePacing() {
     constexpr uint64_t period = 65536, lead = 10000;
@@ -352,6 +392,7 @@ int main() {
     adaptivePacing();
     dataRuns();
     demandBetweenRuns();
+    visitFilter();
     mwx_softc rx; rx.sc_offchan.away = 149;
     for (uint8_t order : {0,0x80}) {
         Mbuf m; m.len = 90; auto *f = m.bytes;
@@ -363,7 +404,12 @@ int main() {
         assert(!mwx_offchan_split(&rx,&m,157));
         assert(mwx_offchan_split(&rx,&m,149));
     }
-    assert(delivered == 2 && !discarded && rx.sc_offchan.rx == 2);
+    assert(delivered == 2 && !discarded && rx.sc_offchan.rx == 2 && rx.sc_offchan.localDataRx == 1);
+    Mbuf foreign; foreign.len = 90;
+    foreign.bytes[0] = 0x88; foreign.bytes[17] = 0x25;
+    foreign.bytes[19] = 0xff; foreign.bytes[20] = 0x94; foreign.bytes[21] = 0x73;
+    foreign.bytes[26] = 4;
+    assert(mwx_offchan_split(&rx, &foreign, 149) && discarded == 1 && delivered == 2);
     assert(rx.sc_offchan.lastAwayData == sim.now && rx.sc_offchan.lastAwayChannel == 149);
     for (uint8_t target : {149,44,6}) {
         sim = {}; mwx_softc sc;

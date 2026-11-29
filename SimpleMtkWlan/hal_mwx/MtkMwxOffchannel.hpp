@@ -28,7 +28,7 @@ struct Visit {
 
 struct State {
     Phase phase;
-    bool enabled, syncEnabled, twoGHz, paused, cancelled, dwellTuned, homeTuned;
+    bool enabled, syncEnabled, twoGHz, openUnicast, paused, cancelled, dwellTuned, homeTuned;
     uint8_t urgentChannel, lastAwayChannel;
     uint64_t urgentUntil, lastAwayData, visitEnd, awaySince, latestReturn;
     uint32_t managementVisit, awayMgmtInFlight;
@@ -41,6 +41,7 @@ struct State {
     uint8_t slots[16], home, away;
     uint64_t homeSince, lastHomeData, retryAfter;
     uint32_t enters, returns, fails, pmFail, lastErr, rx, tx;
+    uint32_t actionRx, localDataRx, dataAck, dataFailed;
     Latency enterTime, returnTime;
 
     static uint16_t clamp(int value, int low, int high) {
@@ -48,6 +49,10 @@ struct State {
     }
     uint8_t physical() const {
         return phase == Phase::Home ? home : phase == Phase::Away ? away : 0;
+    }
+    bool foreignReceiver(uint8_t channel, const uint8_t *frame, size_t length, const uint8_t *local) const {
+        return phase != Phase::Home && away && channel == away && length >= 10 &&
+            !(frame[4] & 1) && memcmp(frame + 4, local, 6) != 0;
     }
     uint64_t txUntil() const {
         return phase == Phase::Away && !cancelled && visitEnd > MtkAwdl::visitTxMarginUS ?
@@ -167,10 +172,11 @@ struct State {
             uint64_t start = radio.now();
             retryUS = 500000;
             error = radio.move(visitChannel, crossBand);
-            radio.restore(filter, target);
+            const bool willDwell = !error && !cancelled && radio.now() < visitEnd;
+            radio.restore(filter, target, willDwell);
             enterTime.record(radio.now() - start);
             if (!error) ++enters;
-            if (!error && !cancelled && radio.now() < visitEnd) {
+            if (willDwell && radio.now() < visitEnd) {
                 phase = Phase::Away;
                 awaySince = radio.now();
                 const uint64_t dwellEnd = awaySince + uint64_t(visitDwellMs) * 1000;
@@ -181,6 +187,7 @@ struct State {
             }
             // A timed-out switch may still complete in firmware. Restore home even then.
             phase = Phase::Leaving;
+            radio.closeVisitRx();
             radio.changed();
             (void)radio.drain();
             start = radio.now();

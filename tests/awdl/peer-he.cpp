@@ -57,6 +57,12 @@ static void testTune() {
         assert(link.enabled == value && !link.fallbackChannel);
         link.configure(req.he,false); assert(!link.enabled);
     }
+    for (bool value : {false,true}) {
+        OSBoolean b(value); OSDictionary dict{OSSymbol("offchan_rx_open"), &b};
+        MtkAwdl::PeerTuneRequest r;
+        assert(parseAwdlTuneDict(&dict,r) && r.tunesVisits() && r.setOffchanRxOpen && r.offchanRxOpen == value);
+        assert(!r.setOffchan && !r.setOffchan2g);
+    }
     for (const char *key : {"offchan","offchan_2g"}) {
         for (bool value : {false,true}) {
             OSBoolean b(value); OSDictionary d{OSSymbol(key), &b};

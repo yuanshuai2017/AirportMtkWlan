@@ -178,18 +178,22 @@ int main(int argc,char**argv){
  assert(counts.verifiedCompletionLastUS==500 && counts.verifiedCompletionMaxUS==500);
 
  // A delayed ACK on the previous channel cannot sustain the current peer.
- auto ack = [](mwx_softc &device, const uint8_t *mac, uint32_t epoch, uint8_t away = 0) {
+ auto ack = [](mwx_softc &device, const uint8_t *mac, uint32_t epoch, uint8_t away = 0, unsigned status = 0) {
   auto tx = packet(24), completion = packet(12);
   memcpy(mtod(tx,uint8_t*)+4,mac,6);
   auto txFree=mtod(completion,uint32_t*);
   txFree[0]=1u<<16;
-  txFree[2]=7u<<16;
+  txFree[2]=(7u<<16) | (status<<13);
   device.sc_txwi.mt_data[7]={1,MwxAwdlTx::Data,epoch,0,false,false,tx,away};
   mwx_mac_tx_free(&device,completion);
  };
+ const auto beforeAwayAck = sc.sc_offchan.dataAck, beforeAwayFail = sc.sc_offchan.dataFailed;
+ ack(sc,other,9,149,1);
+ assert(sc.sc_offchan.dataFailed == beforeAwayFail + 1 && sc.sc_offchan.dataAck == beforeAwayAck);
  assert(!sc.sc_offchan.lastAwayData);
  const auto homeAcks = rate_acks;
  ack(sc,other,9,149);
+ assert(sc.sc_offchan.dataAck == beforeAwayAck + 1 && sc.sc_offchan.dataFailed == beforeAwayFail + 1);
  assert(rate_acks == homeAcks + 1 && !feedbackWide && !feedbackMcs && !feedbackOfdmOnly);
  ack(sc,other,9,6);
  assert(rate_acks == homeAcks + 2 && !feedbackWide && !feedbackMcs && feedbackOfdmOnly);

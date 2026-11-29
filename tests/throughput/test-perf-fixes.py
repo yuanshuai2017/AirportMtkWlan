@@ -298,10 +298,10 @@ struct ieee80211com {
     uint8_t ic_wcl_scan_ssid_length = 0;
 };
 struct mwx_vif { uint8_t idx = 0, wmm_idx = 0; };
-enum class Phase { Home, Entering, Away, Leaving };
+#include "MtkMwxOffchannel.hpp"
+using MwxOffchannel::Phase;
 struct mwx_softc {
-    struct { Phase phase{}; bool enabled{}; uint8_t away{}; unsigned rx{}; uint64_t lastHomeData{};
-        void noteAwayData(uint8_t, uint64_t) {} } sc_offchan;
+    MwxOffchannel::State sc_offchan{};
     uint8_t sc_awdl_tx_channel = 0, sc_awdl_mac[6]{};
     bool sc_offchan_bgscan = false;
     ieee80211com sc_ic;
@@ -428,7 +428,12 @@ static int mwx_tx(mwx_softc *sc, mbuf *m, ieee80211_node*, bool doorbell = true)
     m_freem(m);
     return rv;
 }
-static int mt7921_mac_fill_rx(mwx_softc*, mbuf*, ieee80211_rxinfo *rxi) { rxi->rxi_flags = g_next_rx_flags; return 0; }
+static uint8_t rxChannel;
+static int mt7921_mac_fill_rx(mwx_softc*, mbuf*, ieee80211_rxinfo *rxi) {
+    rxi->rxi_chan = rxChannel;
+    rxi->rxi_flags = g_next_rx_flags;
+    return 0;
+}
 static void mwx_amsdu_add(mwx_softc *sc, mbuf *m, ieee80211_rxinfo*, mbuf_list*) {
     g_amsdu_add_calls++;
     auto *wh = mtod(m, ieee80211_frame*);
@@ -904,6 +909,18 @@ static void test_awdl_action_observation() {
     receive(sizeof(awdl), true);
     assert(sc.sc_awdl_diag_frames == 1);
 
+    sc.sc_offchan.phase = Phase::Away;
+    sc.sc_offchan.away = rxChannel = 149;
+    sc.sc_awdl_mac[0] = 2;
+    const auto before = g_rx_deliver_calls;
+    receive(sizeof(awdl), true); // Foreign receiver.
+    assert(sc.sc_offchan.actionRx == 0 && g_rx_deliver_calls == before);
+    sc.sc_awdl_mac[0] = 0;
+    receive(sizeof(awdl), true); // Matching receiver.
+    assert(sc.sc_offchan.actionRx == 1 && sc.sc_awdl_diag_frames == 2);
+    sc.sc_offchan.phase = Phase::Home;
+    rxChannel = 0;
+
     // A block-ack action claimed by AWDL never reaches the infrastructure RX path.
     auto *m = new mbuf();
     m->len = m->pktlen = sizeof(ieee80211_frame) + 9;
@@ -913,7 +930,7 @@ static void test_awdl_action_observation() {
     const auto delivered = g_rx_deliver_calls;
     g_awdl_ba_consumed = true;
     mwx_rx(&sc, m, &ml);
-    assert(g_rx_deliver_calls == delivered && sc.sc_awdl_diag_frames == 1);
+    assert(g_rx_deliver_calls == delivered && sc.sc_awdl_diag_frames == 2);
     g_awdl_ba_consumed = false;
     awdl_diag_armed = false;
 }
@@ -941,5 +958,6 @@ cpp.write_text("\n".join([
     fn_intr, fn_start, fn_rx, fn_aspm_dev, fn_aspm, fn_traffic, fn_bgscan,
     fn_set_tx, fn_rearm, tests,
 ]))
-subprocess.run(["clang++", "-std=c++14", "-fsanitize=address,undefined", "-g", str(cpp), "-o", str(exe)], check=True)
+subprocess.run(["clang++", "-std=c++14", "-fsanitize=address,undefined", "-g", "-I", str(root / "include"),
+                "-I", str(root / "SimpleMtkWlan/hal_mwx"), str(cpp), "-o", str(exe)], check=True)
 subprocess.run([str(exe)], check=True)

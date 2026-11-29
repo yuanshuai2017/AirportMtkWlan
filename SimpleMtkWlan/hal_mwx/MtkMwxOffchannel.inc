@@ -16,13 +16,15 @@ mwx_offchan_publish(struct mwx_softc *sc)
     if (!controller) return;
     const auto &v = sc->sc_offchan;
     const char *names[] = {"Home", "Entering", "OffChannel", "Leaving"};
-    char stats[320];
+    char stats[448];
     snprintf(stats, sizeof(stats),
         "en=%u 2g=%u dwellMs=%u homeMs=%u enters=%u returns=%u fails=%u pmFail=%u lastErr=%u "
-        "enterUs=%u/%u/%u retUs=%u/%u/%u cur=%u rx=%u tx=%u state=%s paused=%u",
+        "enterUs=%u/%u/%u retUs=%u/%u/%u cur=%u rx=%u tx=%u state=%s paused=%u "
+        "rxOpen=%u actionRx=%u localDataRx=%u dataAck=%u dataFail=%u",
         v.enabled, v.twoGHz, v.dwellMs, v.homeMs, v.enters, v.returns, v.fails, v.pmFail, v.lastErr,
         v.enterTime.minimum, v.enterTime.last, v.enterTime.maximum, v.returnTime.minimum,
-        v.returnTime.last, v.returnTime.maximum, v.physical(), v.rx, v.tx, names[unsigned(v.phase)], v.paused);
+        v.returnTime.last, v.returnTime.maximum, v.physical(), v.rx, v.tx, names[unsigned(v.phase)], v.paused,
+        v.openUnicast, v.actionRx, v.localDataRx, v.dataAck, v.dataFailed);
     sc->sc_offchan_published_rx = v.rx;
     sc->sc_offchan_published_tx = v.tx;
     sc->sc_offchan_published_us = mwx_now_us();
@@ -149,12 +151,22 @@ struct MwxVisitRadio {
         int move = mt7921_mcu_set_chan_info(sc, MCU_EXT_CMD_CHANNEL_SWITCH, false, ch.primary, ch.width, ch.center);
         return move ? move : path;
     }
-    void restore(uint32_t filter, uint8_t ch) {
+    bool openedUnicast = false;
+    void closeVisitRx() {
+        if (openedUnicast) {
+            mwx_set(sc, MT_WF_RFCR(0), MT_WF_RFCR_DROP_OTHER_UC);
+            openedUnicast = false;
+        }
+    }
+    void restore(uint32_t filter, uint8_t ch, bool dwell = false) {
         constexpr uint32_t bits = MT_WF_RFCR_DROP_OTHER_BSS |
             MT_WF_RFCR_DROP_A3_BSSID | MT_WF_RFCR_DROP_A3_MAC | MT_WF_RFCR_DROP_A2_BSSID |
             MT_WF_RFCR_DROP_MCAST | MT_WF_RFCR_DROP_BCAST | MT_WF_RFCR_DROP_MCAST_FILTERED;
         sc->sc_offchan_filter_bits |= filter & bits;
-        mwx_write(sc, MT_WF_RFCR(0), filter & ~bits);
+        openedUnicast = dwell && sc->sc_offchan.openUnicast && sc->sc_awdl_dev_active &&
+            sc->sc_offchan.enabled && (filter & MT_WF_RFCR_DROP_OTHER_UC);
+        const uint32_t visitBit = openedUnicast ? MT_WF_RFCR_DROP_OTHER_UC : 0;
+        mwx_write(sc, MT_WF_RFCR(0), filter & ~(bits | visitBit));
         if (!sc->sc_awdl_dev_active || !sc->sc_offchan.enabled) mwx_offchan_release_filter(sc);
         mt7921_mac_set_timing(sc, ch);
     }

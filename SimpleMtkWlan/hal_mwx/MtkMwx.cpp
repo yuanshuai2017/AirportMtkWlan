@@ -1350,6 +1350,7 @@ mwx_init_hw(struct ifnet *ifp)
 		v.homeTuned = PE_parse_boot_argn("amtk_awdl_offchan_home_ms", &home, sizeof(home));
 		v.enabled = enable != 0;
 		v.twoGHz = twoGHz != 0;
+		v.openUnicast = false;
 		v.dwellMs = v.clamp(dwell, 20, 400);
 		v.homeMs = v.clamp(home, 80, 2000);
 		sc->sc_offchan_initialized = true;
@@ -3159,8 +3160,14 @@ mwx_offchan_split(struct mwx_softc *sc, mbuf_t m, uint8_t channel)
 	const size_t hdr = 26 + ((frame[1] & IEEE80211_FC1_ORDER) ? 4 : 0);
 	// fill_rx already removed the RXD pad and trimmed the payload to the subframe length.
 	if (n >= hdr + 14 && !(frame[1] & 0x44) && !memcmp(frame + 10, frame + hdr + 6, 6)) {
-		if (!memcmp(frame + hdr, sc->sc_awdl_mac, 6))
+		if (!(frame[hdr] & 1)) {
+			if (memcmp(frame + hdr, sc->sc_awdl_mac, 6)) {
+				m_freem(m);
+				return true;
+			}
+			++sc->sc_offchan.localDataRx;
 			sc->sc_offchan.noteAwayData(channel, mwx_now_us());
+		}
 		memcpy(frame + 4, frame + hdr, 6);
 		frame[0] = 0x08;
 		frame[1] &= ~IEEE80211_FC1_ORDER;
@@ -3204,6 +3211,13 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 		return;
 	}
 
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	if (sc->sc_offchan.foreignReceiver(rxi.rxi_chan, mtod(m, const uint8_t *), mbuf_len(m),
+	    sc->sc_awdl_mac)) {
+		m_freem(m);
+		return;
+	}
+#endif
 	if (rxi.rxi_flags & MWX_RXI_AMSDU_MASK) {	/* RX A-MSDU subframe */
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
 		if (sc->sc_offchan.phase == Phase::Away && mwx_offchan_split(sc, m, rxi.rxi_chan))
@@ -3222,8 +3236,10 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 			auto &v = sc->sc_offchan;
 			if (v.phase == Phase::Away && v.away == rxi.rxi_chan) {
 				++v.rx;
-				if (IEEE80211_ADDR_EQ(wh->i_addr1, sc->sc_awdl_mac))
+				if (IEEE80211_ADDR_EQ(wh->i_addr1, sc->sc_awdl_mac)) {
+					++v.localDataRx;
 					v.noteAwayData(v.away, mwx_now_us());
+				}
 			}
 			if (v.enabled && (v.phase == Phase::Home || v.phase == Phase::Entering) &&
 			    rxi.rxi_chan == sc->sc_awdl_tx_channel && IEEE80211_ADDR_EQ(wh->i_addr1, sc->sc_awdl_mac)) {
@@ -3257,8 +3273,10 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 					    count, action[6], rxi.rxi_chan, rxi.rxi_rssi);
 				mwx_awdl_diag_observe_action(sc, m, rxi.rxi_chan);
 				mwx_awdl_observe_he(sc, m, rxi.rxi_chan);
-				if (sc->sc_offchan.phase == Phase::Away && sc->sc_offchan.away == rxi.rxi_chan)
+				if (sc->sc_offchan.phase == Phase::Away && sc->sc_offchan.away == rxi.rxi_chan) {
 					++sc->sc_offchan.rx;
+					++sc->sc_offchan.actionRx;
+				}
 				mtkAwdlObserveAction(sc->sc_awdl_controller, m, rxi.rxi_chan, rxi.rxi_rssi);
 			}
 		}
@@ -9271,6 +9289,10 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 			const auto status = (txval & MT_TX_FREE_STATUS_MASK) >> 13;
 			const bool verified = mt->mt_awdl == MwxAwdlTx::VerifiedService;
 			const bool service = verified || mt->mt_awdl == MwxAwdlTx::Service;
+			if (mt->mt_awdl_away && mt->mt_awdl == MwxAwdlTx::Data) {
+				sc->sc_offchan.dataAck += (status == 0);
+				sc->sc_offchan.dataFailed += (status != 0);
+			}
 			if (mt->mt_awdl_away && !status) {
 				++sc->sc_offchan.tx;
 				if (mt->mt_awdl == MwxAwdlTx::Data)
@@ -12494,6 +12516,7 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 	counts.visitTxUntil = com->sc_offchan.txUntil();
 	counts.offchan = com->sc_offchan.enabled;
 	counts.offchan2g = com->sc_offchan.twoGHz;
+	counts.offchanRxOpen = com->sc_offchan.openUnicast;
 	counts.visitsAvailable = counts.offchan && com->sc_hwtype == MWX_HW_MT7922 &&
 	    !com->sc_offchan.paused && com->sc_offchan.home;
 	counts.dwellMs = com->sc_offchan.dwellMs;
@@ -12623,6 +12646,7 @@ IOReturn MtkMwx::tuneAwdlPeer(const MtkAwdl::PeerTuneRequest &req)
 			else if (v.phase == Phase::Home) mwx_offchan_release_filter(sc);
 		}
 		if (req.setOffchan2g) v.twoGHz = req.offchan2g;
+		if (req.setOffchanRxOpen) v.openUnicast = req.offchanRxOpen;
 		if (req.dwellMs) { v.dwellMs = req.dwellMs; v.dwellTuned = true; }
 		if (req.homeMs) { v.homeMs = req.homeMs; v.homeTuned = true; }
 		mwx_offchan_cancel(sc);

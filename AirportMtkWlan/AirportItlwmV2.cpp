@@ -90,6 +90,9 @@ static bool parseAwdlTuneDict(OSDictionary *tuneDict, MtkAwdl::PeerTuneRequest &
         } else if (strcmp(key, "offchan") == 0) {
             ok = readAwdlTuneBool(val, req.offchan);
             req.setOffchan = true;
+        } else if (strcmp(key, "offchan_rx_open") == 0) {
+            ok = readAwdlTuneBool(val, req.offchanRxOpen);
+            req.setOffchanRxOpen = true;
         } else if (strcmp(key, "offchan_2g") == 0) {
             ok = readAwdlTuneBool(val, req.offchan2g);
             req.setOffchan2g = true;
@@ -230,13 +233,14 @@ IOReturn AirportItlwm::setProperties(OSObject *properties)
             if (self->fHalService->readAwdlAnnouncementCompletions(counts)) {
                 char summary[320];
                 snprintf(summary, sizeof(summary),
-                    "gen=%u fixed_ba=%u max_bw=%u bw=%u cap_mask=0x%02x sco=%u two_stage=%u bss_conn=%u ap_role=%u ra_fixed=%u he=%u offchan=%u offchan_2g=%u offchan_dwell_ms=%u offchan_home_ms=%u",
+                    "gen=%u fixed_ba=%u max_bw=%u bw=%u cap_mask=0x%02x sco=%u two_stage=%u bss_conn=%u ap_role=%u ra_fixed=%u he=%u offchan=%u offchan_2g=%u offchan_dwell_ms=%u offchan_home_ms=%u offchan_rx_open=%u",
                     counts.peerTuneGen, unsigned(counts.peerFixedBa), unsigned(counts.peerMaxBw),
                     unsigned(counts.peerBw), unsigned(counts.peerCapMask),
                     unsigned(counts.peerMatchingSco), unsigned(counts.peerTwoStage),
                     unsigned(counts.peerBssConnected), unsigned(counts.peerApRole),
                     unsigned(counts.peerRaFixed), unsigned(counts.heEnabled),
-                    unsigned(counts.offchan), unsigned(counts.offchan2g), counts.dwellMs, counts.homeMs);
+                    unsigned(counts.offchan), unsigned(counts.offchan2g), counts.dwellMs, counts.homeMs,
+                    unsigned(counts.offchanRxOpen));
                 self->setProperty("MtkAwdlTuneApplied", summary);
             }
             MtkAwdl::WtblDiag diag;
