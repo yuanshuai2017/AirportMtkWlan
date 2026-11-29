@@ -414,6 +414,13 @@ static void activePeerRuns() {
     const uint64_t slot4 = heard + 4 * period + 5000;
     ext.lastAwayData = slot4 - 10000;
     assert(!ext.plan(slot4).channel);
+    // Early arrival on away channel (within entryLead before slot 9 starts) must NOT cancel the visit!
+    const uint64_t slot9 = heard + 9 * period;
+    ext.home = 1; // 2.4 GHz -> cross-band entryLead = 26000 us
+    const auto earlyPlan = ext.plan(slot9 - 5000);
+    assert(earlyPlan.channel == 149 && earlyPlan.aligned && earlyPlan.end == heard + 12 * period);
+    assert(!ext.plan(slot9 - 30000).channel); // Too early (> entryLead) still yields.
+    ext.home = 157;
     // Cross-band (2.4 GHz home -> 5 GHz 149) uses wider entry lead so we arrive before slot start.
     assert(MtkAwdl::visitEntryLead(0, 157, 149) == MtkAwdl::visitLeadUS);
     assert(MtkAwdl::visitEntryLead(0, 1, 149) == 26000);

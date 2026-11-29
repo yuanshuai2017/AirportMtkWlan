@@ -91,8 +91,13 @@ struct State {
         if (peerAligned(now)) {
             const bool stayActive = phase == Phase::Away && away == peer.channel && peer.sparse() &&
                 lastAwayData && now >= lastAwayData && now - lastAwayData < 200000;
-            const uint64_t lead = phase == Phase::Away ? 0 : entryLead(peer.channel);
-            auto run = peer.nextRun(now, lead);
+            const uint64_t lead = entryLead(peer.channel);
+            auto run = peer.nextRun(now, phase == Phase::Away ? 0 : lead);
+            // If we arrived on the away channel slightly ahead of the scheduled slot start
+            // (because of entry lead), wait in place for it instead of cancelling the visit.
+            if (phase == Phase::Away && away == peer.channel &&
+                run.endUS && run.enterUS > now && run.enterUS - now <= lead)
+                run.enterUS = now;
             if (stayActive) {
                 const auto extended = peer.extendRun(now);
                 if (extended.endUS && (!run.endUS || run.enterUS > now || extended.endUS > run.endUS))
