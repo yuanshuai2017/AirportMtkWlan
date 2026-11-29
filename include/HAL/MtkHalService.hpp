@@ -38,7 +38,7 @@
 #include <net80211/ieee80211_var.h>
 
 #ifdef MTK_NATIVE_AWDL
-namespace MtkAwdl { struct AnnouncementCompletions; struct PeerTuneRequest; struct WtblDiag; enum class TxKind : uint8_t; }
+namespace MtkAwdl { struct VisitIntent; struct AnnouncementCompletions; struct PeerTuneRequest; struct WtblDiag; enum class TxKind : uint8_t; }
 #endif
 
 class MtkHalService : public OSObject {
@@ -75,7 +75,7 @@ public:
     virtual IOReturn transmitAwdlAnnouncement(const uint8_t *, size_t, MtkAwdl::TxKind, uint8_t, bool) { return kIOReturnUnsupported; }
     virtual void flushAwdlData() {}
     virtual uint8_t getAwdlChannel(bool &allowed, uint8_t *visitHome = nullptr, uint8_t *windowChannel = nullptr) { allowed = false; return 0; }
-    virtual void serviceAwdlSlots(const uint8_t *, uint8_t urgent = 0, uint64_t until = 0) {}
+    virtual void serviceAwdlSlots(const uint8_t *, const MtkAwdl::VisitIntent * = nullptr) {}
     virtual bool readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &) { return false; }
     virtual IOReturn setAwdlMacAddress(const uint8_t *, bool) { return kIOReturnUnsupported; }
     virtual IOReturn tuneAwdlPeer(const MtkAwdl::PeerTuneRequest &) { return kIOReturnUnsupported; }

@@ -10,7 +10,8 @@ end = ui.index("void MtkAWDLInterface::announcementTimerFired(", begin)
 (root / "build").mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=root / "build", prefix="aw-start-") as tmp:
     out = Path(tmp)
-    (out / "callbacks.inc").write_text(ui[begin:end])
+    visits = ui[ui.index("void MtkAWDLInterface::submitVisitPlan("):ui.index("void MtkAWDLInterface::syncIPv6State(")]
+    (out / "callbacks.inc").write_text(ui[begin:end] + visits)
     exe = out / "window-events"
     subprocess.run(["clang++", "-std=c++14", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
                     "-I", str(out), "-I", str(root / "include"), str(Path(__file__).with_name("window-events.cpp")),

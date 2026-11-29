@@ -55,7 +55,7 @@ public:
     IOReturn transmitAwdlAnnouncement(const uint8_t *, size_t, MtkAwdl::TxKind, uint8_t, bool) override;
     void flushAwdlData() override;
     uint8_t getAwdlChannel(bool &allowed, uint8_t *visitHome = nullptr, uint8_t *windowChannel = nullptr) override;
-    void serviceAwdlSlots(const uint8_t *, uint8_t urgent = 0, uint64_t until = 0) override;
+    void serviceAwdlSlots(const uint8_t *, const MtkAwdl::VisitIntent * = nullptr) override;
     bool readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &) override;
     IOReturn setAwdlMacAddress(const uint8_t *, bool) override;
     IOReturn tuneAwdlPeer(const MtkAwdl::PeerTuneRequest &) override;

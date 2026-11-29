@@ -202,6 +202,11 @@ int main(int argc,char**argv){
  assert(!counts.unicastAcks.lastActive(other));
  ack(sc,other,10);
  assert(counts.unicastAcks.lastActive(other)==1000); // Also track fallback Data without a WCID.
+ assert(!counts.awayAck.timeUS);
+ ack(sc,other,10,149,1);
+ assert(!counts.awayAck.timeUS);
+ ack(sc,other,10,149);
+ assert(counts.awayAck.timeUS == 1000 && counts.awayAck.matches(other,149) && !counts.awayAck.matches(other,6));
  puts("PASS: AWDL completion attribution & rate feedback, short headers,64 valid mixed PAIR/MSDU events,63 truncated PAIR lists; extracted firmware TX-free parser ASan/UBSan.");
 }
 '''

@@ -9315,6 +9315,11 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 						const auto *destination = mtod(mt->mt_mbuf, const uint8_t *) + 4;
 						const auto now = mwx_now_us();
 						counts.unicastAcks.note(destination, now);
+						if (mt->mt_awdl_away) {
+							memcpy(counts.awayAck.address, destination, 6);
+							counts.awayAck.channel = mt->mt_awdl_away;
+							counts.awayAck.timeUS = now;
+						}
 						if (mt->mt_awdl_peer && sc->sc_awdl_peer.active &&
 						    !memcmp(destination, sc->sc_awdl_peer.mac, 6))
 							sc->sc_awdl_peer.lastDataAckUS = now;
@@ -12411,6 +12416,7 @@ uint8_t MtkMwx::getAwdlChannel(bool &allowed, uint8_t *visitHome, uint8_t *windo
 			task_add(sc->sc_nswq, &sc->sc_awdl_peer_task);
 		++sc->sc_awdl_channel_epoch;
 		sc->sc_awdl_completions.unicastAcks = {};
+		sc->sc_awdl_completions.awayAck = {};
 		sc->sc_awdl_completions.verifiedCompletionLastUS = 0;
 		sc->sc_awdl_completions.verifiedCompletionMaxUS = 0;
 	}

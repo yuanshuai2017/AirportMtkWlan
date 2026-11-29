@@ -3,6 +3,7 @@
 #include <cstring>
 #include <vector>
 #include <HAL/Awdl/AWDLVisitPlan.hpp>
+#include <HAL/Awdl/AWDLPeerSchedule.hpp>
 #include <cstdint>
 
 using IOReturn = int;
@@ -33,7 +34,14 @@ static bool IOLockTryLock(void *) {
 using IOService = OSObject;
 struct AirportItlwm : IOService {
     uint64_t servicedAt{};
-    void serviceAwdlSlots(const uint8_t *, uint8_t = 0, uint64_t = 0) { servicedAt = clockUS(); }
+    MtkAwdl::VisitIntent intent{};
+    bool sync = false;
+    void serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *plan = nullptr) {
+        assert(!locks);
+        servicedAt = clockUS();
+        sync = slots != nullptr;
+        intent = plan ? *plan : MtkAwdl::VisitIntent{};
+    }
 };
 #define OSDynamicCast(t,o) dynamic_cast<t *>(o)
 using IOOptionBits = unsigned;
@@ -63,6 +71,20 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
     bool isInactive() const { return inactive; }
     IOTimerEventSource timer, *awWindowTimer = &timer;
     void postAwEnd();
+    bool masterIndicationHasAirDropPtr = true;
+    void submitVisitPlan(AirportItlwm *, const uint8_t *, bool, uint64_t);
+    bool serviceVisitPlan(AirportItlwm *);
+    uint64_t nextPeerVisitUS = 0;
+    MtkAwdl::VisitTraffic heldVisit{};
+    struct { MtkAwdl::VisitTraffic awayAck; bool offchan2g; } lastCompletions{};
+    struct { uint8_t bytes[6], heldForChannel; uint64_t queuedUS; } dataFrames[1]{};
+    unsigned dataHead = 0, dataQueued = 0;
+    struct {
+        uint32_t frames, channel;
+        uint8_t address[6];
+        uint64_t lastDataRxUS, lastScheduleUS;
+        ItlAWDL::PeerSyncInfo sync;
+    } observedPeers[2]{};
     bool windowStopping = false, visiting = false;
     IOService *endProvider = nullptr;
     IOOptionBits endOptions = 0;
@@ -105,7 +127,39 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
 };
 #include "callbacks.inc"
 
+static void visitIntent() {
+    MtkAWDLInterface i;
+    i.infraChannel = 157;
+    i.visitSlots[2] = 149;
+    fakeNow = 1200000;
+    for (unsigned n = 0; n < 2; ++n) {
+        auto &p = i.observedPeers[n];
+        p.address[5] = uint8_t(n + 1);
+        p.channel = 149; p.frames = 1; p.lastScheduleUS = fakeNow;
+        p.sync.awPeriodTU = 16; p.sync.downCounterTU = 64;
+        p.sync.channels[n] = 149;
+    }
+    auto submit = [&]() { return i.serviceVisitPlan(&i.controller); };
+    assert(submit() && i.controller.sync && i.controller.intent.discoveryBoost && !i.controller.intent.peer.mask);
+    i.masterIndicationHasAirDropPtr = false;
+    i.urgentChannel = i.dataFrames[0].heldForChannel = 149;
+    i.dataFrames[0].bytes[5] = 2;
+    i.dataQueued = 1; i.dataFrames[0].queuedUS = fakeNow;
+    i.urgentUntil = fakeNow + MtkAwdl::peerTxHoldUS;
+    assert(submit() && !i.controller.intent.discoveryBoost && i.controller.intent.peer.mask == 2);
+    assert(i.nextPeerVisitUS == fakeNow + 65536 - MtkAwdl::visitLeadUS);
+    i.dataQueued = 0; i.urgentChannel = 0; ++fakeNow;
+    assert(submit() && i.controller.intent.peer.mask == 2);
+    fakeNow = i.urgentUntil;
+    assert(submit() && !i.controller.intent.peer.mask);
+    i.lastCompletions.awayAck = {{0,0,0,0,0,2},149,fakeNow};
+    assert(submit() && i.controller.intent.peer.mask == 2);
+    i.configuration.enabled = false;
+    assert(!submit() && !i.controller.sync && !i.nextPeerVisitUS && !i.heldVisit.timeUS);
+}
+
 int main() {
+    visitIntent();
     MtkAWDLInterface i;
     const uint64_t first = 16383ULL * 65536;
     auto tick = [&](uint64_t t) { fakeNow = t; i.dispatchAwWindow(&i, &i.timer); };

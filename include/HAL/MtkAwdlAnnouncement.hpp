@@ -1,5 +1,6 @@
 // Fixed-channel announcement construction, based on ForbiddenItlwm (GPL-2.0).
 #pragma once
+#include "Awdl/AWDLVisitPlan.hpp"
 #include "MtkAwdlBa.hpp"
 #include "MtkAwdlActionFrame.hpp"
 #include "MtkAwdlData.hpp"
@@ -156,6 +157,7 @@ constexpr unsigned awdlPeerObservationLimit = 8;
 using UnicastAcks = DataPeerActivity<awdlPeerObservationLimit>;
 
 struct AnnouncementCompletions {
+    VisitTraffic awayAck{};
     uint64_t visitTxUntil = 0;
     bool offchan = false, offchan2g = false, offchanRxOpen = false, visitsAvailable = false;
     uint16_t dwellMs = 0, homeMs = 0;

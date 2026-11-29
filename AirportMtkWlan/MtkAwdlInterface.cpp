@@ -1135,10 +1135,11 @@ void MtkAWDLInterface::dispatchAwWindow(OSObject *owner, IOTimerEventSource *sou
     const auto generation = self->syncDisableGeneration;
     uint8_t slots[sizeof(self->visitSlots)];
     if (leadTick) memcpy(slots, self->visitSlots, sizeof(slots));
+    const bool boost = self->masterIndicationHasAirDropPtr;
     IOLockUnlock(self->configurationLock);
     if (leadTick) {
         if (auto *controller = OSDynamicCast(AirportItlwm, self->getProvider()))
-            controller->serviceAwdlSlots(enabled.enabled ? slots : nullptr, self->urgentChannel, self->urgentUntil);
+            self->submitVisitPlan(controller, enabled.enabled ? slots : nullptr, boost, now);
     }
     const uint8_t channel = self->activeChannel ? self->activeChannel :
         self->visiting ? self->transitionChannel : 0;
@@ -1216,6 +1217,8 @@ void MtkAWDLInterface::announcementTimerFired(OSObject *owner, IOTimerEventSourc
         }
     }
     uint64_t delayUS = 20000;
+    if (interface->nextPeerVisitUS > now && interface->nextPeerVisitUS - now < delayUS)
+        delayUS = interface->nextPeerVisitUS - now;
     const uint64_t deadlines[] = {interface->announcements.psf, interface->announcements.mi};
     for (uint64_t due : deadlines)
         if (due > now && due - now < delayUS)
@@ -1358,6 +1361,8 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
             bindTimingPeer(counts.peerMac, clockUS());
     }
     serviceNativeKeepalives(controller, clockUS(), counts.unicastAcks);
+    lastCompletions.awayAck = counts.awayAck;
+    lastCompletions.offchan2g = counts.offchan2g;
     if ((counts.sent == lastCompletions.sent && counts.failed == lastCompletions.failed &&
          counts.dataSent == lastCompletions.dataSent && counts.dataFailed == lastCompletions.dataFailed &&
          counts.txRateIdx == lastCompletions.txRateIdx &&
@@ -1516,6 +1521,29 @@ void MtkAWDLInterface::syncHardwareMac(AirportItlwm *controller)
     setProperty("MtkAwdlDevActive", hardwareMacActive);
 }
 
+void MtkAWDLInterface::submitVisitPlan(AirportItlwm *controller, const uint8_t *slots, bool boost, uint64_t now)
+{
+    nextPeerVisitUS = 0;
+    if (!slots) {
+        heldVisit = {};
+        controller->serviceAwdlSlots(nullptr);
+        return;
+    }
+    if (urgentChannel && now < urgentUntil && dataQueued) {
+        const auto &head = dataFrames[dataHead];
+        if (head.heldForChannel == urgentChannel) {
+            memcpy(heldVisit.address, head.bytes, sizeof(heldVisit.address));
+            heldVisit.channel = urgentChannel;
+            heldVisit.timeUS = head.queuedUS;
+        }
+    }
+    const auto peer = MtkAwdl::activeVisitPeer(observedPeers, infraChannel, lastCompletions.offchan2g,
+                                               lastCompletions.awayAck, heldVisit, now);
+    if (peer.mask) nextPeerVisitUS = peer.nextRun(now).enterUS;
+    const MtkAwdl::VisitIntent intent{peer, urgentUntil, urgentChannel, boost};
+    controller->serviceAwdlSlots(slots, &intent);
+}
+
 bool MtkAWDLInterface::serviceVisitPlan(AirportItlwm *controller)
 {
     apple80211_awdl_sync_enabled request = {};
@@ -1523,8 +1551,9 @@ bool MtkAWDLInterface::serviceVisitPlan(AirportItlwm *controller)
     configuration.readSyncEnabled(&request);
     uint8_t slots[sizeof(visitSlots)];
     memcpy(slots, visitSlots, sizeof(slots));
+    const bool boost = masterIndicationHasAirDropPtr;
     IOLockUnlock(configurationLock);
-    controller->serviceAwdlSlots(request.enabled && !windowStopping ? slots : nullptr, urgentChannel, urgentUntil);
+    submitVisitPlan(controller, request.enabled && !windowStopping ? slots : nullptr, boost, clockUS());
     return request.enabled;
 }
 
@@ -1565,6 +1594,7 @@ void MtkAWDLInterface::syncIPv6State(AirportItlwm *controller)
         dataQueued = 0;
         urgentChannel = 0;
         urgentUntil = 0;
+        heldVisit = {};
         drainDataCompletions();
         for (auto *q : queues)
             if (q)

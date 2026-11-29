@@ -5,6 +5,8 @@
 #include <cstring>
 #include <vector>
 #include "MtkMwxOffchannel.hpp"
+#include <HAL/Awdl/AWDLPeerSchedule.hpp>
+#include <cstdio>
 using MwxOffchannel::Phase;
 using std::min;
 #define __packed __attribute__((packed))
@@ -184,11 +186,11 @@ static void schedule() {
     MwxOffchannel::Visit visit{};
     auto due = [&] { return mwx_offchan_due(&sc, visit); };
     sim.now = 16 * 65536;
-    v.homeSince = sim.now - 99999;
+    v.homeSince = sim.now - 249999;
     assert(!due());
     --v.homeSince;
     v.slots[2] = 44;
-    assert(due() && visit.channel == 149 && visit.end == sim.now + 2*65536 - 15000);
+    assert(due() && visit.channel == 149 && visit.dwellMs == 60);
     v.lastHomeData = sim.now - 499999;
     assert(!due()); --v.lastHomeData;
     assert(due());
@@ -198,6 +200,7 @@ static void schedule() {
     sc.sc_hwtype = 0; assert(!due()); sc.sc_hwtype = MWX_HW_MT7922;
     sc.sc_awdl_peer_retry_us = sim.now + 1; assert(!due()); sc.sc_awdl_peer_retry_us = 0;
     v.homeSince = sim.now - 250000;
+    memset(v.slots, 0, sizeof(v.slots));
     v.slots[0] = 6; assert(!due());
     v.twoGHz = true; assert(due() && visit.channel == 6);
     v.slots[0] = 44; assert(due() && visit.channel == 44);
@@ -248,135 +251,135 @@ static void visitFilter() {
     sim = {};
 }
 static void adaptivePacing() {
-    constexpr uint64_t period = 65536, lead = 10000;
-    const auto boundary = 32 * period;
     mwx_softc sc;
     auto &v = sc.sc_offchan;
-    memset(v.slots, 0, sizeof(v.slots));
-    v.slots[0] = 149;
-    MwxOffchannel::Visit request{};
-    auto due = [&](uint64_t t) { sim.now = t; return mwx_offchan_due(&sc, request); };
-    v.homeSince = boundary - lead - 250000;
-    assert(!due(boundary - lead - 1));
-    assert(due(boundary - lead));
-    assert(request.channel == 149 && request.dwellMs == 60 && request.homeMs == 250);
-    assert(request.end == boundary + period - lead - 5000);
-    ++v.homeSince;
-    assert(!due(boundary - lead));
-    v.slots[1] = v.slots[2] = 149;
-    v.homeSince = boundary - lead - 100000;
-    assert(due(boundary - lead));
-    assert(request.dwellMs == 400 && request.homeMs == 100);
-    assert(request.end == boundary + 3 * period - lead - 5000);
-    assert(due(boundary + 2 * period) && request.dwellMs == 400);
-    assert(!due(boundary + 3 * period - lead));
+    constexpr uint64_t now = 2000000;
+    auto p = v.plan(now);
+    assert(p.channel == 149 && !p.active && p.dwellMs == 60 && p.homeMs == 250);
+    v.discoveryBoost = true;
+    v.lastSweepBoosted = true;
+    p = v.plan(now);
+    assert(p.active && p.dwellMs == 270 && p.homeMs == 420);
     v.dwellTuned = v.homeTuned = true;
-    v.homeMs = 400; v.dwellMs = 35;
-    assert(!due(boundary));
-    v.homeSince = boundary - 400000;
-    assert(due(boundary) && request.dwellMs == 35 && request.homeMs == 400);
-    v.dwellTuned = v.homeTuned = false;
-    v.dwellMs = 60; v.homeMs = 250;
-    memset(v.slots, 0, sizeof(v.slots));
-    v.urgentUntil = boundary + 800000; v.urgentChannel = 44;
-    assert(due(boundary) && request.channel == 44 && request.dwellMs == 300 && request.homeMs == 100);
-    assert(!due(v.urgentUntil));
-    v.syncEnabled = false;
-    assert(!due(boundary));
-    v.syncEnabled = true;
-    v.noteAwayData(149, boundary);
-    assert(due(boundary + 1999999) && request.channel == 149 && request.dwellMs == 300);
-    assert(!due(boundary + 2000000));
-    v.lastHomeData = boundary;
-    assert(!due(boundary + 499999));
-    assert(due(boundary + 500000));
-    v.noteAwayData(6, boundary);
-    assert(!due(boundary + 800000));
-    v.twoGHz = true;
-    assert(due(boundary + 800000) && request.channel == 6);
-    // At 8.7 ms per move, both switches complete before their destination boundary.
-    sim = {}; sim.now = boundary - lead;
-    v.slots[0] = v.slots[1] = 149;
-    v.lastHomeData = 0;
-    assert(due(sim.now));
-    sim.moveUS = 8700;
-    MwxVisitRadio radio{&sc};
-    v.visit(radio, {157,CMD_CBW_80MHZ,155}, request);
-    assert(v.enterTime.last == 8700 && v.returnTime.last == 8700);
-    assert(sim.now == boundary + 2 * period - lead - 5000 + 8700);
-    assert(v.homeSince == sim.now && v.phase == Phase::Home);
-
-    // A first unicast in an isolated discovery slot can sustain the same visit.
-    v.slots[1] = 0;
-    v.urgentUntil = v.lastAwayData = 0;
-    const auto idle = v.plan(boundary);
-    assert(!idle.active);
-    v.phase = Phase::Away; v.away = 149; v.awaySince = boundary;
-    v.latestReturn = boundary + v.maxVisitUS - v.returnMarginUS;
-    v.applyPlan(idle);
-    assert(v.visitEnd == boundary + period - 15000);
-    v.noteAwayData(149, boundary + 1000);
-    assert(v.activeVisit && v.visitEnd == boundary + 300000);
-    v.noteAwayData(149, boundary + 299999);
-    assert(v.visitEnd == boundary + 300000 && v.txUntil() == boundary + 285000);
-    v.cancelled = true;
-    assert(!v.txUntil());
-    v.cancelled = false;
-    v.phase = Phase::Leaving;
-    assert(!v.txUntil());
+    v.dwellMs = 35; v.homeMs = 410;
+    p = v.plan(now);
+    assert(p.dwellMs == 35 && p.homeMs == 410);
+    v.slots[0] = 44;
+    v.sweepVisits = 3;
+    assert(v.plan(now).channel == 44);
+    v.urgentChannel = 149; v.urgentUntil = now + 1;
+    assert(v.plan(now).channel == 149 && v.plan(now + 1).channel == 44);
+    v.phase = Phase::Away; v.away = 149; v.awaySince = now;
+    v.latestReturn = now + v.maxVisitUS - v.returnMarginUS;
+    v.applyPlan(p);
+    assert(v.visitEnd == now + 35000 && v.txUntil() == now + 20000);
+    v.cancelled = true; assert(!v.txUntil());
+    v.cancelled = false; v.phase = Phase::Leaving; assert(!v.txUntil());
 }
 
-static void dataRuns() {
-    constexpr uint64_t period = 65536, lead = 10000, move = 8700;
-    const uint64_t boundary = 32 * period;
-    const uint8_t slots[16] = {149,149,149,149,149,149,157,157,6,149,149,149,149,149,157,157};
-    mwx_softc sc;
-    auto &v = sc.sc_offchan;
-    memcpy(v.slots, slots, sizeof(slots));
-    MwxVisitRadio radio{&sc};
-    MwxOffchannel::Visit request{};
-    sim = {};
-    sim.moveUS = move;
-    for (unsigned first : {0, 9}) {
-        const uint64_t start = boundary + first * period;
-        const unsigned count = first == 0 ? 6 : 5;
-        const auto end = start + count * period;
-        sim.now = start - lead;
-        assert(mwx_offchan_due(&sc, request) && request.channel == 149 && request.dwellMs == 400);
-        assert(request.end == end - v.returnMarginUS);
-        v.visit(radio, {157,CMD_CBW_80MHZ,155}, request);
-        assert(v.phase == Phase::Home && sim.now == v.homeSince);
-        const auto leave = std::min(end, start - lead + 400000) - v.returnMarginUS;
-        assert(sim.now == leave + move && sim.now < end);
-        assert(v.awaySince == start - lead + move && leave - v.awaySince > (count - 1) * period);
-        v.noteAwayData(149, leave);
-        v.urgentChannel = 149; v.urgentUntil = sim.now + 800000;
-        sim.now = v.homeSince + 100000;
-        assert(!mwx_offchan_due(&sc, request));
-        sim.now = end + 2 * period - lead - 1;
-        assert(!mwx_offchan_due(&sc, request));
+// Run the production visit transaction. Count only time after the radio has
+// arrived and before the return move starts. Include the initial home dwell.
+static void sweepCoverage(bool boost) {
+    constexpr uint64_t period = 65536, cycle = period * 16, start = cycle * 4;
+    const uint64_t deadline = boost ? 1500000 : 4000000;
+    uint64_t worst = 0;
+    unsigned most = 0;
+    for (unsigned phase = 0; phase < 32; ++phase) {
+        mwx_softc sc;
+        auto &v = sc.sc_offchan;
+        const uint8_t lowPower[] = {157,0,149,0,0,0,0,0,6,0,149,0,0,0,0,0};
+        memcpy(v.slots, lowPower, sizeof(lowPower));
+        v.homeSince = start;
+        v.discoveryBoost = boost;
+        MwxVisitRadio radio{&sc};
+        sim = {}; sim.now = start; sim.moveUS = 8700;
+        uint64_t met = UINT64_MAX;
+        const uint64_t peerEpoch = start - cycle + phase * period / 2;
+        while (sim.now < start + deadline && met == UINT64_MAX) {
+            MwxOffchannel::Visit p{};
+            if (!mwx_offchan_due(&sc, p)) { sim.now += 2000; continue; }
+            assert(!p.aligned && p.channel == 149);
+            v.visit(radio, {157,CMD_CBW_80MHZ,155}, p);
+            const uint64_t left = sim.now - v.returnTime.last;
+            for (auto edge = peerEpoch; edge < left; edge += cycle) {
+                for (unsigned idx : {0,9}) {
+                    const auto from = edge + idx * period;
+                    const auto to = from + (idx == 0 ? 3 : 2) * period;
+                    const auto covered = std::max(v.awaySince, from) + 15000;
+                    if (covered <= std::min(left,to)) met = std::min(met,covered);
+                }
+            }
+        }
+        assert(met <= start + deadline && v.enters == v.returns && !v.peerVisits);
+        worst = std::max(worst, met - start);
+        most = std::max(most, unsigned(v.sweepVisits));
     }
+    if (boost) assert(most <= 2);
+    printf("%s: 32/32 phases, worst %llu us, %u visits\n", boost ? "boost" : "background",
+           static_cast<unsigned long long>(worst), most);
+    sim = {};
 }
 
-static void demandBetweenRuns() {
-    constexpr uint64_t period = 65536, boundary = 32 * period;
+static void activePeerRuns() {
+    constexpr uint64_t period = 65536, start = 30 * period + 12345;
+    struct Observation {
+        uint32_t frames, channel;
+        uint8_t address[6];
+        uint64_t lastScheduleUS, lastDataRxUS;
+        ItlAWDL::PeerSyncInfo sync;
+    } peers[2]{};
+    MtkAwdl::VisitTraffic ack{}, held{};
+    for (unsigned i = 0; i < 2; ++i) {
+        auto &p = peers[i];
+        p.frames = 12; p.channel = 149; p.address[5] = uint8_t(1+i);
+        p.lastScheduleUS = start + i*period;
+        p.sync.awCounter = i ? 65532 : 12;
+        p.sync.awPeriodTU = 16; p.sync.downCounterTU = 64;
+        p.sync.channels[15] = p.sync.channels[0] = p.sync.channels[1] = 149;
+        p.sync.channels[2] = 6;
+    }
+    auto select = [&](uint64_t t) { return MtkAwdl::activeVisitPeer(peers,157,false,ack,held,t); };
+    const auto heard = peers[1].lastScheduleUS;
+    assert(!select(heard).mask);
+    held = {{0,0,0,0,0,2},149,heard};
+    assert(select(heard).validUntilUS == heard + MtkAwdl::peerTxHoldUS);
+    assert(select(heard + MtkAwdl::peerTxHoldUS - 1).channel == 149);
+    assert(!select(heard + MtkAwdl::peerTxHoldUS).mask);
+    held = {};
+    ack.timeUS = heard; ack.address[5] = 2; ack.channel = 157;
+    assert(!select(heard).mask);
+    ack.channel = 149;
     mwx_softc sc;
     auto &v = sc.sc_offchan;
-    memset(v.slots, 0, sizeof(v.slots));
-    v.slots[7] = v.slots[8] = 149;
-    v.urgentChannel = 44;
-    v.urgentUntil = boundary + 800000;
-    MwxOffchannel::Visit request{};
-    assert(v.due(boundary, request));
-    assert(request.channel == 44 && request.dwellMs == 300);
-    const auto cutoff = boundary + 7 * period - v.returnMarginUS - 100000 - 10000;
-    assert(request.end == cutoff && !v.due(cutoff, request));
-    v.slots[3] = v.home;
-    assert(v.due(boundary, request) && request.end == boundary + 3 * period - v.returnMarginUS);
-    assert(!v.due(boundary + 3 * period, request));
-    v.slots[7] = v.slots[8] = 0;
-    assert(v.due(boundary, request) && request.end == boundary + 3 * period - v.returnMarginUS);
-    assert(!v.due(boundary + 3 * period, request));
+    v.peer = select(heard);
+    assert(v.peer.channel == 149 && v.peer.mask == 0x8003);
+    const auto end = heard + 3 * period; // slots 15, 0 and 1, spanning AW counter wrap.
+    MwxOffchannel::Visit p{};
+    assert(v.due(heard,p) && p.aligned && p.end == end && p.homeMs == 100);
+    assert(v.due(end-30000,p) && !v.due(end-29999,p));
+    assert(!v.due(end,p));
+    const auto next = heard + 16*period;
+    assert(v.peer.nextRun(end).enterUS == next - MtkAwdl::visitLeadUS);
+    assert(!v.due(next-10001,p) && v.due(next-10000,p) && p.aligned);
+    v.lastHomeData = next-20000;
+    assert(!v.due(next-10000,p));
+    v.lastHomeData = 0;
+    v.homeSince = next-109999;
+    assert(!v.due(next-10000,p) && v.due(next-9999,p));
+    sim = {}; sim.now = next-9999; sim.moveUS = 8700;
+    MwxVisitRadio radio{&sc};
+    v.visit(radio,{157,CMD_CBW_80MHZ,155},p);
+    assert(v.peerVisits == 1 && !v.sweepVisits && v.awaySince < next);
+    assert(sim.now == next + 3*period + sim.moveUS);
+    peers[0].lastDataRxUS = heard + 1;
+    assert(select(heard+1).cyclePhaseUS != v.peer.cyclePhaseUS);
+    held = ack; held.timeUS = heard+1;
+    assert(select(heard+1).cyclePhaseUS == v.peer.cyclePhaseUS);
+    assert(!select(heard+3000000).mask);
+    assert(!v.plan(heard+3000000).aligned && v.plan(heard+3000000).channel == 149);
+    peers[1].lastScheduleUS += 1000000;
+    assert(!select(heard+3000000).mask); // Sync alone cannot renew a data lock.
+    sim = {};
 }
 
 static void command(unsigned n, int cmd, unsigned primary, unsigned center, unsigned width) {
@@ -390,8 +393,9 @@ int main() {
     visitAccounting();
     schedule();
     adaptivePacing();
-    dataRuns();
-    demandBetweenRuns();
+    sweepCoverage(true);
+    sweepCoverage(false);
+    activePeerRuns();
     visitFilter();
     mwx_softc rx; rx.sc_offchan.away = 149;
     for (uint8_t order : {0,0x80}) {

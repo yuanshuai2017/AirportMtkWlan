@@ -24,6 +24,7 @@ struct Visit {
     uint64_t end;
     uint16_t dwellMs, homeMs;
     bool active;
+    bool aligned = false;
 };
 
 struct State {
@@ -32,7 +33,9 @@ struct State {
     uint8_t urgentChannel, lastAwayChannel;
     uint64_t urgentUntil, lastAwayData, visitEnd, awaySince, latestReturn;
     uint32_t managementVisit, awayMgmtInFlight;
-    bool activeVisit;
+    bool activeVisit, alignedVisit, discoveryBoost, lastSweepBoosted;
+    MtkAwdl::VisitPeerWindow peer;
+    uint32_t sweepVisits, peerVisits;
     uint16_t visitDwellMs;
     // Leave time for the five-millisecond TX drain and a same-band radio move.
     static constexpr uint64_t returnMarginUS = 5000 + MtkAwdl::visitLeadUS;
@@ -78,67 +81,62 @@ struct State {
                 applyPlan(request);
         }
     }
-    // Fit demand into a gap without taking an explicit home slot or missing the next run.
-    uint64_t demandEnd(uint64_t now, uint64_t slotNumber, uint16_t homeGapMs) const {
-        constexpr auto period = MtkAwdl::visitPeriodUS;
-        uint64_t homeBoundary = UINT64_MAX;
-        for (unsigned offset = 0; offset < 16; ++offset) {
-            const auto slot = (slotNumber + offset) & 15;
-            const auto boundary = (slotNumber + offset) * period;
-            if (slots[slot] == home && homeBoundary == UINT64_MAX)
-                homeBoundary = boundary;
-            if (accepts(slots[slot]) && slots[slot] == slots[(slot + 1) & 15]) {
-                const uint64_t recovery = returnMarginUS + uint64_t(homeGapMs) * 1000 + MtkAwdl::visitLeadUS;
-                if (homeBoundary <= now + returnMarginUS || boundary <= now + recovery) return 0;
-                const auto beforeRun = boundary - recovery;
-                const auto beforeHome = homeBoundary - returnMarginUS;
-                return beforeRun < beforeHome ? beforeRun : beforeHome;
-            }
-        }
-        if (homeBoundary == UINT64_MAX) return UINT64_MAX;
-        return homeBoundary > now + returnMarginUS ? homeBoundary - returnMarginUS : 0;
+    bool peerAligned(uint64_t now) const {
+        return accepts(peer.channel) && peer.mask && now < peer.validUntilUS;
     }
     Visit plan(uint64_t now) const {
-        constexpr auto period = MtkAwdl::visitPeriodUS;
-        const uint64_t slotNumber = (now + MtkAwdl::visitLeadUS) / period;
-        const unsigned slot = slotNumber & 15;
-        const uint8_t scheduled = slots[slot];
-        uint8_t demand = 0;
-        if (accepts(urgentChannel) && now < urgentUntil)
-            demand = urgentChannel;
-        else if (lastAwayData && now - lastAwayData < 2000000 && accepts(lastAwayChannel))
-            demand = lastAwayChannel;
-        const bool run = accepts(scheduled) &&
-            (slots[(slot + 15) & 15] == scheduled || slots[(slot + 1) & 15] == scheduled);
-
-        const bool demandOnly = !run && demand;
-        const uint8_t ch = demandOnly ? demand : scheduled;
-        if (!accepts(ch)) return {};
-        const bool active = run || demand == ch;
-        const int activeLimitMs = run ? int(maxVisitUS / 1000) : 300;
-        const auto dwell = active ? clamp(dwellTuned ? dwellMs : activeLimitMs, 20, activeLimitMs) : dwellMs;
-        const auto gap = active ? clamp(homeTuned ? homeMs : 100, 100, 2000) : homeMs;
-
-        uint64_t end;
-        if (demandOnly) {
-            end = demandEnd(now, slotNumber, gap);
-        } else {
-            unsigned count = 1;
-            while (count < 16 && slots[(slot + count) & 15] == ch) ++count;
-            end = (slotNumber + count) * period - returnMarginUS;
+        if (peerAligned(now)) {
+            const auto run = peer.nextRun(now, phase == Phase::Away ? 0 : MtkAwdl::visitLeadUS);
+            if (!run.endUS || run.enterUS > now) return {};
+            return {peer.channel, run.endUS, dwellTuned ? dwellMs : uint16_t(maxVisitUS / 1000),
+                    clamp(homeTuned ? homeMs : 100, 100, 2000), true, true};
         }
-        return {ch, end, dwell, gap, active};
+
+        // Weight discovery by the host plan. Give a less frequent social channel
+        // one turn in four without tying any visit to a local EAW boundary.
+        const uint8_t social[] = {149, 44, 6};
+        unsigned weight[3] = {};
+        for (auto ch : slots) {
+            for (unsigned i = 0; i < 3; ++i)
+                if (ch == social[i] && accepts(ch)) ++weight[i];
+        }
+        unsigned primary = 0;
+        for (unsigned i = 1; i < 3; ++i)
+            if (weight[i] > weight[primary]) primary = i;
+        if (!weight[primary]) return {};
+        uint8_t target = social[primary];
+        if ((sweepVisits & 3) == 3) {
+            uint8_t others[2];
+            unsigned count = 0;
+            for (unsigned i = 0; i < 3; ++i)
+                if (i != primary && weight[i]) others[count++] = social[i];
+            if (count) target = others[(sweepVisits / 4) % count];
+        }
+        const bool urgent = accepts(urgentChannel) && now < urgentUntil;
+        const bool data = accepts(lastAwayChannel) && lastAwayData && now - lastAwayData < 2000000;
+        if (urgent) target = urgentChannel;
+        else if (data) target = lastAwayChannel;
+        else if (phase != Phase::Home && memchr(slots, away, sizeof(slots)) && accepts(away))
+            target = away;
+
+        const bool boost = discoveryBoost || urgent || data;
+        // Including two 9 ms moves, the boosted cadence covers the 3+2-slot
+        // discovery sequence in two visits while leaving about 60% for home.
+        const uint16_t dwell = boost && !dwellTuned ? 270 : dwellMs;
+        const uint16_t gap = boost && !homeTuned ? (lastSweepBoosted ? 420 : 100) : homeMs;
+        return {target, UINT64_MAX, dwell, gap, boost, false};
     }
     bool due(uint64_t now, Visit &visit) const {
         if (phase != Phase::Home || !enabled || !syncEnabled || paused || !home || now < retryAfter ||
             (lastHomeData && now - lastHomeData < 500000)) return false;
         visit = plan(now);
         return visit.channel && now - homeSince >= uint64_t(visit.homeMs) * 1000 &&
-            visit.end >= now + 20000;
+            visit.end >= now + (visit.aligned ? 30000 : 20000);
     }
 
     void applyPlan(Visit request) {
         activeVisit = request.active;
+        alignedVisit = request.aligned;
         visitDwellMs = request.dwellMs;
         visitEnd = request.end < latestReturn ? request.end : latestReturn;
         if (phase == Phase::Away) {
@@ -178,6 +176,9 @@ struct State {
             if (!error) ++enters;
             if (willDwell && radio.now() < visitEnd) {
                 phase = Phase::Away;
+                lastSweepBoosted = activeVisit && !alignedVisit;
+                if (alignedVisit) ++peerVisits;
+                else ++sweepVisits;
                 awaySince = radio.now();
                 const uint64_t dwellEnd = awaySince + uint64_t(visitDwellMs) * 1000;
                 if (dwellEnd < visitEnd) visitEnd = dwellEnd;

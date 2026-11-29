@@ -131,6 +131,9 @@ private:
     uint8_t transitionChannel = 0, urgentChannel = 0;
     uint64_t urgentUntil = 0;
     bool serviceVisitPlan(AirportItlwm *);
+    void submitVisitPlan(AirportItlwm *, const uint8_t *, bool, uint64_t);
+    uint64_t nextPeerVisitUS = 0;
+    MtkAwdl::VisitTraffic heldVisit{};
     MtkAwdl::AnnouncementSchedule homeAnnouncements{};
     uint8_t infraChannel = 0;
     uint8_t activeChannel = 0;

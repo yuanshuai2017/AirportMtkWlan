@@ -20,11 +20,12 @@ mwx_offchan_publish(struct mwx_softc *sc)
     snprintf(stats, sizeof(stats),
         "en=%u 2g=%u dwellMs=%u homeMs=%u enters=%u returns=%u fails=%u pmFail=%u lastErr=%u "
         "enterUs=%u/%u/%u retUs=%u/%u/%u cur=%u rx=%u tx=%u state=%s paused=%u "
-        "rxOpen=%u actionRx=%u localDataRx=%u dataAck=%u dataFail=%u",
+        "rxOpen=%u actionRx=%u localDataRx=%u dataAck=%u dataFail=%u boost=%u peerAlign=%u sweep=%u peerVis=%u",
         v.enabled, v.twoGHz, v.dwellMs, v.homeMs, v.enters, v.returns, v.fails, v.pmFail, v.lastErr,
         v.enterTime.minimum, v.enterTime.last, v.enterTime.maximum, v.returnTime.minimum,
         v.returnTime.last, v.returnTime.maximum, v.physical(), v.rx, v.tx, names[unsigned(v.phase)], v.paused,
-        v.openUnicast, v.actionRx, v.localDataRx, v.dataAck, v.dataFailed);
+        v.openUnicast, v.actionRx, v.localDataRx, v.dataAck, v.dataFailed,
+        v.discoveryBoost, v.peerAligned(mwx_now_us()), v.sweepVisits, v.peerVisits);
     sc->sc_offchan_published_rx = v.rx;
     sc->sc_offchan_published_tx = v.tx;
     sc->sc_offchan_published_us = mwx_now_us();
@@ -81,14 +82,19 @@ mwx_offchan_ready(struct mwx_softc *sc)
 }
 
 static bool
+mwx_offchan_allowed(struct mwx_softc *sc, uint8_t ch)
+{
+    const auto &channel = sc->sc_ic.ic_channels[ch];
+    return channel.ic_freq == (ch == 6 ? 2437 : 5000 + 5 * ch) &&
+        !(channel.ic_flags & (IEEE80211_CHAN_DFS | IEEE80211_CHAN_PASSIVE));
+}
+
+static bool
 mwx_offchan_due(struct mwx_softc *sc, MwxOffchannel::Visit &visit)
 {
     auto &v = sc->sc_offchan;
     if (!v.due(mwx_now_us(), visit) || !mwx_offchan_ready(sc)) return false;
-    const auto ch = visit.channel;
-    const auto &channel = sc->sc_ic.ic_channels[ch];
-    return channel.ic_freq == (ch == 6 ? 2437 : 5000 + 5 * ch) &&
-        !(channel.ic_flags & (IEEE80211_CHAN_DFS | IEEE80211_CHAN_PASSIVE)) &&
+    return mwx_offchan_allowed(sc, visit.channel) &&
         ieee80211_chan2ieee(&sc->sc_ic, sc->sc_ic.ic_bss->ni_chan) == v.home;
 }
 
@@ -237,29 +243,44 @@ mwx_offchan_task(void *arg)
     }, ih, sc);
 }
 
-void MtkMwx::serviceAwdlSlots(const uint8_t *slots, uint8_t urgent, uint64_t until)
+void MtkMwx::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *intent)
 {
     auto *sc = com;
     if (!sc || sc->sc_hwtype != MWX_HW_MT7922 || !getMainWorkLoop()->inGate()) return;
     auto &v = sc->sc_offchan;
-    if ((v.rx != sc->sc_offchan_published_rx || v.tx != sc->sc_offchan_published_tx) &&
-        mwx_now_us() - sc->sc_offchan_published_us >= 100000)
-        mwx_offchan_publish(sc);
     v.syncEnabled = slots != nullptr;
-    v.urgentChannel = urgent;
-    v.urgentUntil = until;
+    if (!slots || !v.enabled) intent = nullptr;
+    const auto now = mwx_now_us();
+    const bool wasAligned = v.alignedVisit;
+    const bool wasBoosted = v.discoveryBoost;
+    const bool hadPeer = v.peer.mask != 0;
+    v.urgentChannel = intent && mwx_offchan_allowed(sc, intent->urgentChannel) ? intent->urgentChannel : 0;
+    v.urgentUntil = intent ? intent->urgentUntil : 0;
+    v.peer = intent ? intent->peer : MtkAwdl::VisitPeerWindow{};
+    if (v.peer.mask && !mwx_offchan_allowed(sc, v.peer.channel)) v.peer = {};
+    v.discoveryBoost = intent && intent->discoveryBoost;
+    if (wasBoosted != v.discoveryBoost || hadPeer != (v.peer.mask != 0) ||
+        ((v.rx != sc->sc_offchan_published_rx || v.tx != sc->sc_offchan_published_tx) &&
+         now - sc->sc_offchan_published_us >= 100000))
+        mwx_offchan_publish(sc);
     if (!slots || !v.enabled) {
         v.urgentChannel = v.lastAwayChannel = 0;
+        v.lastSweepBoosted = false;
         bzero(v.slots, sizeof(v.slots));
         mwx_offchan_cancel(sc);
         return;
     }
-    const bool changed = memcmp(v.slots, slots, sizeof(v.slots)) != 0;
-    if (changed) memcpy(v.slots, slots, sizeof(v.slots));
-    const auto now = mwx_now_us();
+    uint8_t eligible[sizeof(v.slots)];
+    for (unsigned i = 0; i < sizeof(eligible); ++i)
+        eligible[i] = MtkAwdl::visitSocialChannel(slots[i], v.twoGHz) &&
+                      mwx_offchan_allowed(sc, slots[i]) ? slots[i] : 0;
+    if (v.lastAwayChannel && !mwx_offchan_allowed(sc, v.lastAwayChannel)) v.lastAwayChannel = 0;
+    const bool changed = memcmp(v.slots, eligible, sizeof(eligible)) != 0;
+    if (changed) memcpy(v.slots, eligible, sizeof(v.slots));
     if (v.phase != Phase::Home) {
         if (!mwx_offchan_ready(sc)) mwx_offchan_cancel(sc);
-        else if (changed) {
+        else if (!v.cancelled && v.phase != Phase::Leaving &&
+                 (changed || wasAligned || v.peerAligned(now) || wasBoosted != v.discoveryBoost)) {
             const auto plan = v.plan(now);
             if (plan.channel != v.away) mwx_offchan_cancel(sc);
             else {
