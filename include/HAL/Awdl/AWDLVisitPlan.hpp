@@ -52,12 +52,30 @@ struct VisitRun {
     uint64_t enterUS, endUS;
 };
 
+inline uint64_t visitEntryLead(uint32_t lastEnterUS, uint8_t homeChannel, uint8_t targetChannel)
+{
+    const bool crossBand = homeChannel && targetChannel && ((homeChannel <= 14) != (targetChannel <= 14));
+    uint64_t lead = crossBand ? 26000 : visitLeadUS;
+    if (lastEnterUS) {
+        const uint64_t measured = uint64_t(lastEnterUS) + 6000;
+        if (measured > lead) lead = measured;
+    }
+    return lead > 35000 ? 35000 : lead;
+}
+
 struct VisitPeerWindow {
     uint64_t cyclePhaseUS, validUntilUS;
     uint32_t periodUS;
     uint16_t mask;
     uint8_t channel;
     uint16_t awayMask = 0;
+
+    unsigned slotCount() const {
+        unsigned n = 0;
+        for (unsigned m = mask; m; m &= m - 1) ++n;
+        return n;
+    }
+    bool sparse() const { return slotCount() <= 3; }
 
     // cyclePhaseUS is the local clock modulo one peer cycle at the start of slot zero.
     VisitRun nextRun(uint64_t now, uint64_t lead = visitLeadUS) const {

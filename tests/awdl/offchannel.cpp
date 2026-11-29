@@ -405,6 +405,21 @@ static void activePeerRuns() {
     assert(extPlan.channel == 149 && extPlan.aligned && extPlan.end == heard + 3 * period);
     // At slot 3 (explicit ch 6 in awayMask) -> yields even with fresh away data.
     assert(!ext.plan(heard + 3 * period).channel);
+    // Data-mode schedule (>=4 slots on 149): do NOT linger into peer's 0 (off-channel/sleep) slots.
+    peers[0].sync.channels[0] = peers[0].sync.channels[1] = peers[0].sync.channels[2] = peers[0].sync.channels[3] = 149;
+    peers[0].sync.channels[8] = 6;
+    peers[0].sync.channels[9] = peers[0].sync.channels[10] = peers[0].sync.channels[11] = 149;
+    ext.peer = MtkAwdl::activeVisitPeer(peers, 157, false, {}, {}, heard);
+    assert(!ext.peer.sparse() && ext.peer.slotCount() == 7);
+    const uint64_t slot4 = heard + 4 * period + 5000;
+    ext.lastAwayData = slot4 - 10000;
+    assert(!ext.plan(slot4).channel);
+    // Cross-band (2.4 GHz home -> 5 GHz 149) uses wider entry lead so we arrive before slot start.
+    assert(MtkAwdl::visitEntryLead(0, 157, 149) == MtkAwdl::visitLeadUS);
+    assert(MtkAwdl::visitEntryLead(0, 1, 149) == 26000);
+    assert(MtkAwdl::visitEntryLead(20000, 1, 149) == 26000);
+    assert(MtkAwdl::visitEntryLead(25000, 1, 149) == 31000);
+    assert(MtkAwdl::visitEntryLead(80000, 1, 149) == 35000);
     // Away-channel announcement peer selection picks winning election master on away channel, ignoring home & self-loops.
     struct AnnObs {
         uint32_t frames, channel;

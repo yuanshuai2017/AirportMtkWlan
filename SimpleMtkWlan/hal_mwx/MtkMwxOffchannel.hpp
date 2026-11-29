@@ -84,11 +84,15 @@ struct State {
     bool peerAligned(uint64_t now) const {
         return accepts(peer.channel) && peer.mask && now < peer.validUntilUS;
     }
+    uint64_t entryLead(uint8_t target) const {
+        return MtkAwdl::visitEntryLead(enterTime.last, home, target);
+    }
     Visit plan(uint64_t now) const {
         if (peerAligned(now)) {
-            const bool stayActive = phase == Phase::Away && away == peer.channel &&
+            const bool stayActive = phase == Phase::Away && away == peer.channel && peer.sparse() &&
                 lastAwayData && now >= lastAwayData && now - lastAwayData < 200000;
-            auto run = peer.nextRun(now, phase == Phase::Away ? 0 : MtkAwdl::visitLeadUS);
+            const uint64_t lead = phase == Phase::Away ? 0 : entryLead(peer.channel);
+            auto run = peer.nextRun(now, lead);
             if (stayActive) {
                 const auto extended = peer.extendRun(now);
                 if (extended.endUS && (!run.endUS || run.enterUS > now || extended.endUS > run.endUS))

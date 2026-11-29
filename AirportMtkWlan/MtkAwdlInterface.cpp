@@ -1618,7 +1618,10 @@ void MtkAWDLInterface::submitVisitPlan(AirportItlwm *controller, const uint8_t *
     }
     const auto peer = MtkAwdl::activeVisitPeer(observedPeers, infraChannel, lastCompletions.offchan2g,
                                                lastCompletions.awayAck, heldVisit, now);
-    if (peer.mask) nextPeerVisitUS = peer.nextRun(now).enterUS;
+    if (peer.mask) {
+        const auto lead = MtkAwdl::visitEntryLead(0, infraChannel, peer.channel);
+        nextPeerVisitUS = peer.nextRun(now, lead).enterUS;
+    }
     const MtkAwdl::VisitIntent intent{peer, urgentUntil, urgentChannel, boost};
     controller->serviceAwdlSlots(slots, &intent);
 }
