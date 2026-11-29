@@ -213,6 +213,7 @@ struct AnnouncementCompletions {
     uint32_t peerBaRxRejected = 0;
     uint32_t peerBaRxRejectFilter = 0;
     uint32_t peerBaRxRejectResponder = 0;
+    uint32_t peerBaRxAwayDeclines = 0;
     uint32_t peerBaRxLastStatus = 0;
     uint32_t peerBaRespOk = 0;
     uint32_t peerBaDelba = 0;

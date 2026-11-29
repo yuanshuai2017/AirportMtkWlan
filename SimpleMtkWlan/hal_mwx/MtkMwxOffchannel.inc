@@ -99,7 +99,9 @@ struct MwxVisitRadio {
     }
     int drain() {
         const auto end = now() + 5000;
-        while (sc->sc_awdl_completions.dataInFlight) {
+        // On return, include pending management replies on the away channel.
+        while (sc->sc_awdl_completions.dataInFlight || (sc->sc_offchan.phase == Phase::Leaving &&
+               sc->sc_txwi.mt_nfree + MT_PACKET_ID_FIRST != sc->sc_txwi.mt_count)) {
             auto t = now();
             if (t >= end) return EBUSY;
             sleepUntil(min(t + 1000, end));

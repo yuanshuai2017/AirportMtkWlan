@@ -35,7 +35,7 @@ struct State {
     uint16_t visitDwellMs;
     // Leave time for the five-millisecond TX drain and a same-band radio move.
     static constexpr uint64_t returnMarginUS = 5000 + MtkAwdl::visitLeadUS;
-    static constexpr uint64_t maxVisitUS = 240000;
+    static constexpr uint64_t maxVisitUS = 400000;
     uint16_t dwellMs, homeMs;
     uint8_t slots[16], home, away;
     uint64_t homeSince, lastHomeData, retryAfter;
@@ -59,9 +59,28 @@ struct State {
         lastAwayData = now;
         if (phase == Phase::Away && !activeVisit && ch == away && !cancelled) {
             const auto request = plan(now);
-            if (request.channel == ch && request.active)
+            if (request.channel == ch && request.active && request.end > visitEnd)
                 applyPlan(request);
         }
+    }
+    // Fit demand into a gap without taking an explicit home slot or missing the next run.
+    uint64_t demandEnd(uint64_t now, uint64_t slotNumber, uint16_t homeGapMs) const {
+        constexpr auto period = MtkAwdl::visitPeriodUS;
+        uint64_t homeBoundary = UINT64_MAX;
+        for (unsigned offset = 0; offset < 16; ++offset) {
+            const auto slot = (slotNumber + offset) & 15;
+            const auto boundary = (slotNumber + offset) * period;
+            if (slots[slot] == home && homeBoundary == UINT64_MAX)
+                homeBoundary = boundary;
+            if (accepts(slots[slot]) && slots[slot] == slots[(slot + 1) & 15]) {
+                const uint64_t recovery = returnMarginUS + uint64_t(homeGapMs) * 1000 + MtkAwdl::visitLeadUS;
+                if (homeBoundary <= now + returnMarginUS || boundary <= now + recovery) return 0;
+                const auto beforeRun = boundary - recovery;
+                const auto beforeHome = homeBoundary - returnMarginUS;
+                return beforeRun < beforeHome ? beforeRun : beforeHome;
+            }
+        }
+        return UINT64_MAX; // Low-power plan with no contiguous social slots.
     }
     Visit plan(uint64_t now) const {
         constexpr auto period = MtkAwdl::visitPeriodUS;
@@ -76,16 +95,18 @@ struct State {
         const bool run = accepts(scheduled) &&
             (slots[(slot + 15) & 15] == scheduled || slots[(slot + 1) & 15] == scheduled);
 
-        // Follow contiguous discovery slots. Traffic can also request a visit during low power.
-        const uint8_t ch = !run && demand ? demand : scheduled;
+        const bool demandOnly = !run && demand;
+        const uint8_t ch = demandOnly ? demand : scheduled;
         if (!accepts(ch)) return {};
         const bool active = run || demand == ch;
-        const int activeLimitMs = run ? 240 : 200;
+        const int activeLimitMs = run ? int(maxVisitUS / 1000) : 200;
         const auto dwell = active ? clamp(dwellTuned ? dwellMs : activeLimitMs, 20, activeLimitMs) : dwellMs;
         const auto gap = active ? clamp(homeTuned ? homeMs : 100, 100, 2000) : homeMs;
 
-        uint64_t end = UINT64_MAX;
-        if (run || !active) {
+        uint64_t end;
+        if (demandOnly) {
+            end = demandEnd(now, slotNumber, gap);
+        } else {
             unsigned count = 1;
             while (count < 16 && slots[(slot + count) & 15] == ch) ++count;
             end = (slotNumber + count) * period - returnMarginUS;

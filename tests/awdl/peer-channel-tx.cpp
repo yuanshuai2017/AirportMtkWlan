@@ -16,7 +16,8 @@ struct AirportItlwm {
     uint8_t physical = 157;
     std::vector<uint8_t> sent;
     bool readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &out) { out = counts; return true; }
-    int transmitAwdlAnnouncement(const uint8_t *, size_t, MtkAwdl::TxKind, uint8_t channel, bool) {
+    int transmitAwdlAnnouncement(const uint8_t *frame, size_t, MtkAwdl::TxKind kind, uint8_t channel, bool) {
+        if (physical == 149) assert(frame[0] == 0x08 && kind == MtkAwdl::TxKind::Data);
         assert(channel == physical);
         sent.push_back(channel);
         return kIOReturnSuccess;
@@ -28,7 +29,7 @@ struct MtkAWDLInterface {
     struct Observation { uint8_t address[6], channel; unsigned frames; uint64_t lastFrameUS, lastDataRxUS; };
     Observation observedPeers[8]{};
     struct Packet { uint16_t length; uint8_t bytes[64], heldForChannel; uint64_t queuedUS; };
-    enum { dataCapacity = 4, kDataResumeLateUS = 4000 };
+    enum { dataCapacity = 32, kDataResumeLateUS = 4000 };
     Packet dataFrames[dataCapacity]{};
     unsigned dataHead{}, dataQueued{}, dataDoneCount{}, dataAckQueued{}, offchanTxHeld{}, offchanTxFlushed{};
     unsigned dataTxQueued{}, dataEct1Cleared{}, dataRejected{}, visitRequests{};
@@ -103,6 +104,27 @@ int main() {
     iface.enqueue(); pump(); assert(iface.dataQueued == 1);
     radio.counts.visitsAvailable = false; nowUS += 20000; pump();
     assert(!iface.dataQueued && iface.offchanTxFlushed == 2);
+    // Freshly queued away traffic can fill the non-aggregated window without a probe tick.
+    radio.counts.visitsAvailable = true;
+    radio.counts.peerWcidActive = true;
+    radio.counts.peerBaState = MtkAwdl::PeerBaState::Active;
+    radio.counts.peerBw = 80;
+    memcpy(radio.counts.peerMac, dst, 6);
+    move(149);
+    for (int rate : {0, 6, 10}) {
+        const unsigned limit = rate >= 6 ? 16 : 8;
+        radio.counts.txRateIdx = rate;
+        radio.counts.dataInFlight = 0;
+        iface.dataProbe.lastTxUS = nowUS;
+        const auto before = radio.sent.size();
+        for (unsigned i = 0; i <= limit; ++i) iface.enqueue();
+        pump();
+        assert(radio.sent.size() == before + limit && iface.dataQueued == 1);
+        radio.counts.dataInFlight = limit;
+        pump(); assert(iface.dataQueued == 1);
+        --radio.counts.dataInFlight;
+        pump(); assert(!iface.dataQueued);
+    }
     iface.hear(0, 6, nowUS);
     assert(!MtkAwdl::peerTxChannel(iface.observedPeers, dst, 157, 157, false, nowUS));
     assert(MtkAwdl::peerTxChannel(iface.observedPeers, dst, 157, 157, true, nowUS) == 6);

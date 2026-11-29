@@ -190,9 +190,9 @@ static void adaptivePacing() {
     v.slots[1] = v.slots[2] = 149;
     v.homeSince = boundary - lead - 100000;
     assert(due(boundary - lead));
-    assert(request.dwellMs == 240 && request.homeMs == 100);
+    assert(request.dwellMs == 400 && request.homeMs == 100);
     assert(request.end == boundary + 3 * period - lead - 5000);
-    assert(due(boundary + 2 * period) && request.dwellMs == 240);
+    assert(due(boundary + 2 * period) && request.dwellMs == 400);
     assert(!due(boundary + 3 * period - lead));
     v.dwellTuned = v.homeTuned = true;
     v.homeMs = 400; v.dwellMs = 35;
@@ -236,13 +236,63 @@ static void adaptivePacing() {
     const auto idle = v.plan(boundary);
     assert(!idle.active);
     v.phase = Phase::Away; v.away = 149; v.awaySince = boundary;
-    v.latestReturn = boundary + 225000;
+    v.latestReturn = boundary + v.maxVisitUS - v.returnMarginUS;
     v.applyPlan(idle);
     assert(v.visitEnd == boundary + period - 15000);
     v.noteAwayData(149, boundary + 1000);
     assert(v.activeVisit && v.visitEnd == boundary + 200000);
     v.noteAwayData(149, boundary + 199999);
     assert(v.visitEnd == boundary + 200000);
+}
+
+static void dataRuns() {
+    constexpr uint64_t period = 65536, lead = 10000, move = 8700;
+    const uint64_t boundary = 32 * period;
+    const uint8_t slots[16] = {149,149,149,149,149,149,157,157,6,149,149,149,149,149,157,157};
+    mwx_softc sc;
+    auto &v = sc.sc_offchan;
+    memcpy(v.slots, slots, sizeof(slots));
+    MwxVisitRadio radio{&sc};
+    MwxOffchannel::Visit request{};
+    sim = {};
+    sim.moveUS = move;
+    for (unsigned first : {0, 9}) {
+        const uint64_t start = boundary + first * period;
+        const unsigned count = first == 0 ? 6 : 5;
+        const auto end = start + count * period;
+        sim.now = start - lead;
+        assert(mwx_offchan_due(&sc, request) && request.channel == 149 && request.dwellMs == 400);
+        assert(request.end == end - v.returnMarginUS);
+        v.visit(radio, {157,CMD_CBW_80MHZ,155}, request);
+        assert(v.phase == Phase::Home && sim.now == v.homeSince);
+        const auto leave = std::min(end, start - lead + 400000) - v.returnMarginUS;
+        assert(sim.now == leave + move && sim.now < end);
+        assert(v.awaySince == start - lead + move && leave - v.awaySince > (count - 1) * period);
+        v.noteAwayData(149, leave);
+        v.urgentChannel = 149; v.urgentUntil = sim.now + 800000;
+        sim.now = v.homeSince + 100000;
+        assert(!mwx_offchan_due(&sc, request));
+        sim.now = end + 2 * period - lead - 1;
+        assert(!mwx_offchan_due(&sc, request));
+    }
+}
+
+static void demandBetweenRuns() {
+    constexpr uint64_t period = 65536, boundary = 32 * period;
+    mwx_softc sc;
+    auto &v = sc.sc_offchan;
+    memset(v.slots, 0, sizeof(v.slots));
+    v.slots[7] = v.slots[8] = 149;
+    v.urgentChannel = 44;
+    v.urgentUntil = boundary + 800000;
+    MwxOffchannel::Visit request{};
+    assert(v.due(boundary, request));
+    assert(request.channel == 44 && request.dwellMs == 200);
+    const auto cutoff = boundary + 7 * period - v.returnMarginUS - 100000 - 10000;
+    assert(request.end == cutoff && !v.due(cutoff, request));
+    v.slots[3] = v.home;
+    assert(v.due(boundary, request) && request.end == boundary + 3 * period - v.returnMarginUS);
+    assert(!v.due(boundary + 3 * period, request));
 }
 
 static void command(unsigned n, int cmd, unsigned primary, unsigned center, unsigned width) {
@@ -255,6 +305,8 @@ static void command(unsigned n, int cmd, unsigned primary, unsigned center, unsi
 int main() {
     schedule();
     adaptivePacing();
+    dataRuns();
+    demandBetweenRuns();
     mwx_softc rx; rx.sc_offchan.away = 149;
     for (uint8_t order : {0,0x80}) {
         Mbuf m; m.len = 90; auto *f = m.bytes;
@@ -292,6 +344,13 @@ int main() {
     sim = {}; mwx_softc busy;
     busy.sc_awdl_completions.dataInFlight = 1; visit(busy,149);
     assert(sim.commands.empty() && !sim.nulls[1] && sim.now == 1005000);
+    sim = {}; mwx_softc returning;
+    MwxVisitRadio drain{&returning};
+    returning.sc_offchan.phase = Phase::Leaving;
+    --returning.sc_txwi.mt_nfree;
+    assert(!returning.sc_awdl_completions.dataInFlight && drain.drain() == EBUSY && sim.now == 1005000);
+    ++returning.sc_txwi.mt_nfree;
+    assert(drain.drain() == 0);
     sim = {}; mwx_softc congested;
     --congested.sc_txwi.mt_nfree; visit(congested,149);
     assert(sim.commands.empty() && sim.now == 1008000);

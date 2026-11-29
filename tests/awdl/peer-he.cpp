@@ -68,10 +68,10 @@ static void testTune() {
     }
     for (const char *key : {"offchan_dwell_ms","offchan_home_ms"}) {
         bool dwell = !strcmp(key,"offchan_dwell_ms");
-        for (unsigned ms : {19,20,60,79,80,250,300,301,2000,2001}) {
+        for (unsigned ms : {19,20,60,79,80,250,300,301,400,401,2000,2001}) {
             OSNumber n(ms); OSDictionary d{OSSymbol(key), &n};
             MtkAwdl::PeerTuneRequest r;
-            bool valid = dwell ? ms >= 20 && ms <= 300 : ms >= 80 && ms <= 2000;
+            bool valid = dwell ? ms >= 20 && ms <= 400 : ms >= 80 && ms <= 2000;
             assert(parseAwdlTuneDict(&d,r) == valid);
             if (valid) assert((dwell ? r.dwellMs : r.homeMs) == ms);
         }

@@ -1070,7 +1070,8 @@ static bool	mwx_awdl_ba_rx(struct mwx_softc *, mbuf_t, uint8_t);
 static void	mwx_awdl_rx_deliver(struct mwx_softc *, mbuf_t, uint8_t);
 static bool	mwx_awdl_rx_ba_bar(struct mwx_softc *, mbuf_t, uint8_t);
 static void	mwx_awdl_rx_data(struct mwx_softc *, mbuf_t, uint8_t);
-static int	mwx_awdl_ba_send(struct mwx_softc *, struct ieee80211_node *, const uint8_t *, size_t);
+static int	mwx_awdl_ba_send(struct mwx_softc *, struct ieee80211_node *, const uint8_t *, size_t,
+    uint8_t visitChannel = 0);
 static int	mwx_awdl_peer_shutdown(struct mwx_softc *, bool, bool);
 static void	mwx_awdl_peer_error(struct mwx_softc *, MwxAwdlPeer::Failure);
 #endif
@@ -1348,7 +1349,7 @@ mwx_init_hw(struct ifnet *ifp)
 		v.homeTuned = PE_parse_boot_argn("amtk_awdl_offchan_home_ms", &home, sizeof(home));
 		v.enabled = enable != 0;
 		v.twoGHz = twoGHz != 0;
-		v.dwellMs = v.clamp(dwell, 20, 300);
+		v.dwellMs = v.clamp(dwell, 20, 400);
 		v.homeMs = v.clamp(home, 80, 2000);
 		sc->sc_offchan_initialized = true;
 	}
@@ -2590,11 +2591,12 @@ mwx_awdl_rate_val(struct mwx_softc *sc, bool useHt, bool wide = false, uint8_t h
 }
 
 static void
-mwx_awdl_rate_feedback(struct mwx_softc *sc, bool failed, bool wide = false, uint8_t heMcs = 0)
+mwx_awdl_rate_feedback(struct mwx_softc *sc, bool failed, bool wide = false, uint8_t heMcs = 0,
+    bool ofdmOnly = false)
 {
 	if (!sc)
 		return;
-	const uint8_t maxRung = (wide ? 11 : 10) + (heMcs >= 8 ? heMcs - 7 : 0);
+	const uint8_t maxRung = ofdmOnly ? 5 : (wide ? 11 : 10) + (heMcs >= 8 ? heMcs - 7 : 0);
 	if (sc->sc_awdl_rate_idx > maxRung)
 		sc->sc_awdl_rate_idx = maxRung;
 	if (!failed) {
@@ -2687,9 +2689,10 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 		if (unicast) {
 			txd3 &= ~MT_TXD3_NO_ACK;
 			const MwxAwdlPeer::ChannelWidth width = dedicated ? peer.width : MwxAwdlPeer::ChannelWidth{};
-			const uint32_t rateVal = onHome ? mwx_awdl_rate_val(sc, sc->sc_awdl_tx_channel >= 36,
+			const uint8_t channel = onHome ? sc->sc_awdl_tx_channel : mt->mt_awdl_away;
+			const uint32_t rateVal = mwx_awdl_rate_val(sc, channel >= 36,
 			    width.code == CMD_CBW_80MHZ && sc->sc_capa.num_streams >= 2,
-			    dedicated ? sc->sc_awdl_he.fixedMcs : 0) : (MT_PHY_TYPE_OFDM << MT_TX_RATE_MODE_SHIFT) | 11;
+			    dedicated ? sc->sc_awdl_he.fixedMcs : 0);
 			const uint32_t mode = (rateVal & MT_TX_RATE_MODE_MASK) >> MT_TX_RATE_MODE_SHIFT;
 			txd3 = MwxAwdlPeer::dataBaFlags(txd3, dedicated, peer.ba, qosTidZero, mode, sc->sc_awdl_fixed_ba);
 			if (MwxAwdlPeer::fixedBaRate(txd3, sc->sc_awdl_fixed_ba)) {
@@ -9281,9 +9284,11 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 					counts.unicastReportedFailed += (status != 0);
 					if (status != 0)
 						counts.unicastLastFailStatus = status;
-					if (!mt->mt_awdl_away) mwx_awdl_rate_feedback(sc, status != 0, mt->mt_awdl_peer &&
-					    sc->sc_awdl_completions.peerBw == 80 && sc->sc_capa.num_streams >= 2,
-					    mt->mt_awdl_peer && sc->sc_awdl_peer.active ? sc->sc_awdl_he.fixedMcs : 0);
+					const bool homePeer = !mt->mt_awdl_away && mt->mt_awdl_peer;
+					mwx_awdl_rate_feedback(sc, status != 0,
+					    homePeer && counts.peerBw == 80 && sc->sc_capa.num_streams >= 2,
+					    homePeer && sc->sc_awdl_peer.active ? sc->sc_awdl_he.fixedMcs : 0,
+					    mt->mt_awdl_away && mt->mt_awdl_away < 36);
 				}
 			} else if (status == 0) {
 				if (verified && mt->mt_awdl_epoch == sc->sc_awdl_channel_epoch) {
@@ -12095,6 +12100,29 @@ mwx_awdl_ba_rx(struct mwx_softc *sc, mbuf_t packet, uint8_t channel)
 
 	const bool isRequest = length >= 26 && frame[25] == MtkAwdl::baRequest;
 	counts.peerBaRxReq += isRequest;
+	const auto &visit = sc->sc_offchan;
+	if (visit.phase != Phase::Home) {
+		++counts.peerBaRxRejected;
+		MtkAwdl::BaRequest request;
+		const auto *source = frame + 10;
+		constexpr uint8_t zero[ETHER_ADDR_LEN] = {};
+		if (visit.phase != Phase::Away || channel != visit.away || !isRequest ||
+		    !MtkAwdl::isBaActionTo(frame, length, sc->sc_awdl_mac) ||
+		    memcmp(frame + 16, MtkAwdl::awdlBssid, ETHER_ADDR_LEN) ||
+		    (source[0] & 1) || !memcmp(source, zero, ETHER_ADDR_LEN) ||
+		    !memcmp(source, sc->sc_awdl_mac, ETHER_ADDR_LEN) ||
+		    !MtkAwdl::parseBaRequest(frame, length, request)) {
+			++counts.peerBaRxRejectFilter;
+			return true;
+		}
+
+		++counts.peerBaRxRejectResponder;
+		uint8_t decline[MtkAwdl::baRequestLength];
+		MtkAwdl::buildBaResponse(decline, sc->sc_awdl_mac, source, request, IEEE80211_STATUS_REFUSED);
+		if (!mwx_awdl_ba_send(sc, sc->sc_ic.ic_bss, decline, sizeof(decline), channel))
+			++counts.peerBaRxAwayDeclines;
+		return true;
+	}
 	auto &peer = sc->sc_awdl_peer;
 	MtkAwdl::BaResponse response;
 	const bool hasResponse = MtkAwdl::parseBaResponse(frame, length, response);
@@ -12162,9 +12190,15 @@ mwx_awdl_ba_rx(struct mwx_softc *sc, mbuf_t packet, uint8_t channel)
 
 static int
 mwx_awdl_ba_send(struct mwx_softc *sc, struct ieee80211_node *node,
-    const uint8_t *frame, size_t length)
+    const uint8_t *frame, size_t length, uint8_t visitChannel)
 {
-	if (sc->sc_offchan.phase != Phase::Home) return EBUSY;
+	const auto &visit = sc->sc_offchan;
+	if (visitChannel) {
+		if (visit.phase != Phase::Away || visit.away != visitChannel || visit.cancelled ||
+		    !node || mwx_now_us() >= visit.visitEnd) return EBUSY;
+	} else if (visit.phase != Phase::Home) {
+		return EBUSY;
+	}
 	mbuf_t packet = nullptr;
 	if (mbuf_getpacket(MBUF_DONTWAIT, &packet) || !packet)
 		return ENOMEM;

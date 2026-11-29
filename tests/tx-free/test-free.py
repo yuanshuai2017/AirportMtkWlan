@@ -51,7 +51,12 @@ unsigned releases;
 unsigned awdlWakes;
 void mtkAwdlTxCompleted(void *) { ++awdlWakes; }
 unsigned rate_acks = 0, rate_fails = 0;
-void mwx_awdl_rate_feedback(mwx_softc*, bool failed, bool, uint8_t) { if (failed) ++rate_fails; else ++rate_acks; }
+bool feedbackWide, feedbackOfdmOnly;
+uint8_t feedbackMcs;
+void mwx_awdl_rate_feedback(mwx_softc*, bool failed, bool wide, uint8_t mcs, bool ofdmOnly) {
+ feedbackWide = wide; feedbackMcs = mcs; feedbackOfdmOnly = ofdmOnly;
+ if (failed) ++rate_fails; else ++rate_acks;
+}
 uint64_t mach_absolute_time() { return 2000000; }
 void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *ns) { *ns = ticks; }
 void mwx_txwi_put(mwx_softc*,mwx_txwi*mt){assert(mt->mt_busy);mt->mt_busy=0;if(mt->mt_mbuf){m_freem(mt->mt_mbuf);mt->mt_mbuf=nullptr;}releases++;}
@@ -183,8 +188,12 @@ int main(int argc,char**argv){
   mwx_mac_tx_free(&device,completion);
  };
  assert(!sc.sc_offchan.lastAwayData);
+ const auto homeAcks = rate_acks;
  ack(sc,other,9,149);
- assert(sc.sc_offchan.phase == Phase::Home && sc.sc_offchan.lastAwayChannel == 149 &&
+ assert(rate_acks == homeAcks + 1 && !feedbackWide && !feedbackMcs && !feedbackOfdmOnly);
+ ack(sc,other,9,6);
+ assert(rate_acks == homeAcks + 2 && !feedbackWide && !feedbackMcs && feedbackOfdmOnly);
+ assert(sc.sc_offchan.phase == Phase::Home && sc.sc_offchan.lastAwayChannel == 6 &&
         sc.sc_offchan.lastAwayData == 1000);
  assert(!counts.unicastAcks.lastActive(other));
  ack(sc,other,10);

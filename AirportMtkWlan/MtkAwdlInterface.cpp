@@ -1394,6 +1394,7 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
          counts.peerTuneGen == lastCompletions.peerTuneGen &&
          counts.peerBaRxRejectFilter == lastCompletions.peerBaRxRejectFilter &&
          counts.peerBaRxRejectResponder == lastCompletions.peerBaRxRejectResponder &&
+         counts.peerBaRxAwayDeclines == lastCompletions.peerBaRxAwayDeclines &&
          counts.bssHeReady == lastCompletions.bssHeReady &&
          counts.peerHeSeen == lastCompletions.peerHeSeen &&
          counts.peerHeActive == lastCompletions.peerHeActive &&
@@ -1446,6 +1447,7 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
     setProperty("MtkAwdlPeerTuneGeneration", counts.peerTuneGen, 32);
     setProperty("MtkAwdlPeerBaRxRejectFilter", counts.peerBaRxRejectFilter, 32);
     setProperty("MtkAwdlPeerBaRxRejectResponder", counts.peerBaRxRejectResponder, 32);
+    setProperty("MtkAwdlPeerBaRxAwayDeclines", counts.peerBaRxAwayDeclines, 32);
     setProperty("MtkAwdlIPv6FirmwareFailed", counts.dataFailed, 32);
     setProperty("MtkAwdlTxRateIdx", counts.txRateIdx, 32);
     setProperty("MtkAwdlPeerWcid", counts.peerWcid, 32);
@@ -1811,7 +1813,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         dataActivity.note(counts.peerMac, counts.peerLastDataAckUS);
     uint32_t inFlight = haveCounts ? counts.dataInFlight : 0;
     const uint8_t rateIdx = haveCounts ? counts.txRateIdx : 0;
-    const bool wideBa = counts.peerBaState == MtkAwdl::PeerBaState::Active &&
+    const bool wideBa = !visiting && counts.peerBaState == MtkAwdl::PeerBaState::Active &&
         (!counts.peerFixedBa || rateIdx >= 7) && counts.peerBw > 20;
     const bool fast80Ba = wideBa && counts.peerBw == 80 && !counts.peerFixedBa;
     const uint64_t estPktUS = fast80Ba ? 45ULL : wideBa ? (counts.peerBw == 80 ? 180ULL : 250ULL) : (rateIdx == 0) ? 2500ULL :
@@ -1842,7 +1844,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
     // A timed-out schedule can still predict "away" here. Let the bounded
     // probe burst through instead of immediately blocking it a second time.
     const bool probingAfterPause = dataPause.probeAfterTimeout(wantPause, now);
-    const bool unknownTiming = !timingActive && memcmp(timingPeer, zero, sizeof(timingPeer)) != 0;
+    const bool unknownTiming = !visiting && !timingActive && memcmp(timingPeer, zero, sizeof(timingPeer)) != 0;
     const uint64_t usUntilAway = timingActive && !probingAfterPause ? peerSchedule.usUntilAway(now) : UINT64_MAX;
     const bool baWindow = MtkAwdl::baRequestWindow(timingActive && !wantPause &&
         peerSchedule.presentInEntry(peerSchedule.eawAt(now, nullptr)), now, dataProbe.lastRxUS);
@@ -1868,7 +1870,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         const bool probing = probingAfterPause || (unknownTiming && !matchedHold && !dataActivity.recent(ethernet, now));
         if (probing && !probeCanRefill)
             break;
-        const bool dedicated = !group && haveCounts && counts.peerWcidActive &&
+        const bool dedicated = !visiting && !group && haveCounts && counts.peerWcidActive &&
             !memcmp(ethernet, counts.peerMac, sizeof(counts.peerMac));
         const bool qos = dedicated && counts.peerBaState != MtkAwdl::PeerBaState::Requested &&
             counts.peerBaState != MtkAwdl::PeerBaState::Failed;
@@ -1981,11 +1983,8 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel)
     const auto rxUS = clockUS();
     if (fromTimingPeer)
         dataProbe.lastRxUS = rxUS;
-    if (!(destination[0] & 1) && (fromTimingPeer ||
-        (lastCompletions.peerWcidActive && !memcmp(view.source, lastCompletions.peerMac, 6))))
-        dataActivity.note(view.source, rxUS);
-
     if (!(destination[0] & 1)) {
+        dataActivity.note(view.source, rxUS);
         for (auto &entry : observedPeers) {
             if (entry.channel == channel && !memcmp(entry.address, view.source, 6)) {
                 entry.lastDataRxUS = rxUS;

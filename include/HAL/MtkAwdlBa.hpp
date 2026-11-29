@@ -48,12 +48,15 @@ inline bool baRequestWindow(bool present, uint64_t now, uint64_t lastPeerRx) {
     return present && lastPeerRx && now >= lastPeerRx && now - lastPeerRx <= recentRxUS;
 }
 
+inline bool isBaActionTo(const uint8_t *frame, size_t length, const uint8_t *local) {
+    return length >= 26 && frame[0] == 0xd0 && !(frame[1] & 0xc7) &&
+        !(frame[22] & 0xf) && frame[24] == baCategory && !memcmp(frame + 4, local, 6);
+}
+
 inline bool isPeerBaAction(const uint8_t *frame, size_t length, const uint8_t *local,
                            const uint8_t *peer) {
     // The peer MAC is also the BSSID configured for our AWDL firmware slot.
-    return length >= 26 && frame[0] == 0xd0 && !(frame[1] & 0xc7) &&
-        !(frame[22] & 0xf) && frame[24] == baCategory &&
-        !memcmp(frame + 4, local, 6) && !memcmp(frame + 10, peer, 6) &&
+    return isBaActionTo(frame, length, local) && !memcmp(frame + 10, peer, 6) &&
         (!memcmp(frame + 16, awdlBssid, 6) || !memcmp(frame + 16, peer, 6));
 }
 

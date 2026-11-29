@@ -97,7 +97,7 @@ static bool parseAwdlTuneDict(OSDictionary *tuneDict, MtkAwdl::PeerTuneRequest &
             const bool dwell = strcmp(key, "offchan_dwell_ms") == 0;
             auto *n = OSDynamicCast(OSNumber, val);
             const auto ms = n ? n->unsigned64BitValue() : 0;
-            ok = dwell ? ms >= 20 && ms <= 300 : ms >= 80 && ms <= 2000;
+            ok = dwell ? ms >= 20 && ms <= 400 : ms >= 80 && ms <= 2000;
             if (ok) (dwell ? req.dwellMs : req.homeMs) = uint16_t(ms);
         } else if (strcmp(key, "he") == 0) {
             ok = readAwdlTuneBool(val, req.he);
