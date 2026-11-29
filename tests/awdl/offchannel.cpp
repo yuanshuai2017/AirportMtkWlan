@@ -63,7 +63,8 @@ struct mwx_softc {
 struct Command { int cmd, seq; uint8_t bytes[76]; };
 struct Simulation {
     uint64_t now = 1000000, moveUS = 457;
-    uint32_t rf = UINT32_MAX;
+    uint32_t savedFilter = UINT32_MAX, rf = savedFilter;
+    bool retainPmSlot = false;
     unsigned nulls[2]{}, resumes = 0, waits = 0;
     bool pmAck = true, noAck = false, preempt = false;
     std::vector<int> errors, timing, channels;
@@ -92,7 +93,11 @@ int mwx_awdl_send_command(mwx_softc *, int, void *, size_t, const char *) { asse
 int mwx_mcu_send_wait(mwx_softc *, int, void *, size_t) { assert(false); return 1; }
 int mwx_send_null_pm(mwx_softc *sc, int pm) {
     assert(bool(pm) == sc->sc_offchan_tag_pm);
-    if (pm) { sc->sc_offchan_pm_done = !sim.noAck; sc->sc_offchan_ack = sim.pmAck; }
+    if (pm) {
+        sc->sc_offchan_pm_done = !sim.noAck;
+        sc->sc_offchan_ack = sim.pmAck;
+        if (sim.retainPmSlot) --sc->sc_txwi.mt_nfree;
+    }
     else assert(sc->sc_offchan.phase == Phase::Home && sc->sc_ic.ic_if.if_snd);
     ++sim.nulls[pm];
     return 0;
@@ -106,10 +111,10 @@ uint32_t mwx_read(mwx_softc *, int) { return sim.rf; }
 void mwx_write(mwx_softc *, int, uint32_t rf) { sim.rf = rf; }
 void mwx_set(mwx_softc *, int, uint32_t bits) { sim.rf |= bits; }
 void mt7921_mac_set_timing(mwx_softc *, uint8_t ch) {
-    constexpr auto bits = MT_WF_RFCR_DROP_OTHER_UC | MT_WF_RFCR_DROP_OTHER_BSS | MT_WF_RFCR_DROP_A3_BSSID |
+    constexpr auto bits = MT_WF_RFCR_DROP_OTHER_BSS | MT_WF_RFCR_DROP_A3_BSSID |
         MT_WF_RFCR_DROP_A3_MAC | MT_WF_RFCR_DROP_A2_BSSID | MT_WF_RFCR_DROP_MCAST | MT_WF_RFCR_DROP_BCAST |
         MT_WF_RFCR_DROP_MCAST_FILTERED;
-    assert(sim.rf == (UINT32_MAX & ~bits));
+    assert(sim.rf == (sim.savedFilter & ~bits));
     sim.timing.push_back(ch);
 }
 void ifq_set_oactive(int *q) { *q = 1; }
@@ -138,6 +143,36 @@ void mwx_awdl_rx_deliver(mwx_softc *, mbuf_t m, uint8_t channel) {
     ++delivered;
 }
 #include "radio.inc"
+#include "accounting.inc"
+
+static void visitAccounting() {
+    mwx_softc sc;
+    auto &v = sc.sc_offchan;
+    v.clearManagement();
+    Txwi old{};
+    for (auto phase : {Phase::Home, Phase::Away}) {
+        v.phase = phase;
+        v.away = 149;
+        for (auto tag : {MwxAwdlTx::Sync, MwxAwdlTx::Service, MwxAwdlTx::VerifiedService,
+                         MwxAwdlTx::BaAction, MwxAwdlTx::BaRequest, MwxAwdlTx::Data,
+                         MwxAwdlTx::GroupData, MwxAwdlTx::None}) {
+            assign(&sc, &old, tag);
+            bool data = tag == MwxAwdlTx::Data || tag == MwxAwdlTx::GroupData;
+            assert(sc.sc_awdl_completions.dataInFlight == unsigned(data));
+            assert(v.awayMgmtInFlight == unsigned(phase == Phase::Away && !data && tag != MwxAwdlTx::None));
+            release(&sc, &old);
+            assert(!old.mt_awdl_mgmt_visit && !v.awayMgmtInFlight && !sc.sc_awdl_completions.dataInFlight);
+        }
+    }
+    assign(&sc, &old, MwxAwdlTx::BaAction);
+    v.clearManagement();
+    Txwi current{};
+    assign(&sc, &current, MwxAwdlTx::Sync);
+    release(&sc, &old);
+    assert(v.awayMgmtInFlight == 1);
+    release(&sc, &current);
+    assert(!v.awayMgmtInFlight);
+}
 
 static void schedule() {
     mwx_softc sc;
@@ -168,8 +203,9 @@ static void schedule() {
 }
 static void visit(mwx_softc &sc, uint8_t target, uint64_t remaining = 150000) {
     MwxVisitRadio radio{&sc};
+    const auto resumes = sim.resumes;
     sc.sc_offchan.visit(radio,{157,CMD_CBW_80MHZ,155},{target,sim.now+remaining,60,250,false});
-    assert(sc.sc_offchan.phase == Phase::Home && sim.resumes == 1 && !sc.sc_ic.ic_if.if_snd);
+    assert(sc.sc_offchan.phase == Phase::Home && sim.resumes == resumes + 1 && !sc.sc_ic.ic_if.if_snd);
 }
 static void adaptivePacing() {
     constexpr uint64_t period = 65536, lead = 10000;
@@ -203,13 +239,13 @@ static void adaptivePacing() {
     v.dwellMs = 60; v.homeMs = 250;
     memset(v.slots, 0, sizeof(v.slots));
     v.urgentUntil = boundary + 800000; v.urgentChannel = 44;
-    assert(due(boundary) && request.channel == 44 && request.dwellMs == 200 && request.homeMs == 100);
+    assert(due(boundary) && request.channel == 44 && request.dwellMs == 300 && request.homeMs == 100);
     assert(!due(v.urgentUntil));
     v.syncEnabled = false;
     assert(!due(boundary));
     v.syncEnabled = true;
     v.noteAwayData(149, boundary);
-    assert(due(boundary + 1999999) && request.channel == 149 && request.dwellMs == 200);
+    assert(due(boundary + 1999999) && request.channel == 149 && request.dwellMs == 300);
     assert(!due(boundary + 2000000));
     v.lastHomeData = boundary;
     assert(!due(boundary + 499999));
@@ -240,9 +276,14 @@ static void adaptivePacing() {
     v.applyPlan(idle);
     assert(v.visitEnd == boundary + period - 15000);
     v.noteAwayData(149, boundary + 1000);
-    assert(v.activeVisit && v.visitEnd == boundary + 200000);
-    v.noteAwayData(149, boundary + 199999);
-    assert(v.visitEnd == boundary + 200000);
+    assert(v.activeVisit && v.visitEnd == boundary + 300000);
+    v.noteAwayData(149, boundary + 299999);
+    assert(v.visitEnd == boundary + 300000 && v.txUntil() == boundary + 285000);
+    v.cancelled = true;
+    assert(!v.txUntil());
+    v.cancelled = false;
+    v.phase = Phase::Leaving;
+    assert(!v.txUntil());
 }
 
 static void dataRuns() {
@@ -287,10 +328,13 @@ static void demandBetweenRuns() {
     v.urgentUntil = boundary + 800000;
     MwxOffchannel::Visit request{};
     assert(v.due(boundary, request));
-    assert(request.channel == 44 && request.dwellMs == 200);
+    assert(request.channel == 44 && request.dwellMs == 300);
     const auto cutoff = boundary + 7 * period - v.returnMarginUS - 100000 - 10000;
     assert(request.end == cutoff && !v.due(cutoff, request));
     v.slots[3] = v.home;
+    assert(v.due(boundary, request) && request.end == boundary + 3 * period - v.returnMarginUS);
+    assert(!v.due(boundary + 3 * period, request));
+    v.slots[7] = v.slots[8] = 0;
     assert(v.due(boundary, request) && request.end == boundary + 3 * period - v.returnMarginUS);
     assert(!v.due(boundary + 3 * period, request));
 }
@@ -303,6 +347,7 @@ static void command(unsigned n, int cmd, unsigned primary, unsigned center, unsi
     assert(c.bytes[10] == (primary <= 14 ? 0 : 1) && c.bytes[17] == width && c.bytes[18] == center);
 }
 int main() {
+    visitAccounting();
     schedule();
     adaptivePacing();
     dataRuns();
@@ -340,24 +385,42 @@ int main() {
         visit(sc,149);
         assert(sim.commands.empty() && sc.sc_offchan.pmFail == 1 && sim.nulls[0] == 1);
         assert(sim.now == (missing ? 1008000 : 1000000));
+        assert(sc.sc_offchan.lastErr == unsigned(missing ? ETIMEDOUT : EIO));
+        assert(sc.sc_offchan.retryAfter == sim.now + 100000);
     }
     sim = {}; mwx_softc busy;
     busy.sc_awdl_completions.dataInFlight = 1; visit(busy,149);
     assert(sim.commands.empty() && !sim.nulls[1] && sim.now == 1005000);
+    assert(busy.sc_offchan.lastErr == EBUSY && busy.sc_offchan.retryAfter == sim.now + 100000);
     sim = {}; mwx_softc returning;
     MwxVisitRadio drain{&returning};
     returning.sc_offchan.phase = Phase::Leaving;
     --returning.sc_txwi.mt_nfree;
-    assert(!returning.sc_awdl_completions.dataInFlight && drain.drain() == EBUSY && sim.now == 1005000);
-    ++returning.sc_txwi.mt_nfree;
+    assert(drain.drain() == 0 && sim.now == 1000000);
+    returning.sc_offchan.awayMgmtInFlight = 1;
+    assert(drain.drain() == EBUSY && sim.now == 1005000);
+    returning.sc_offchan.phase = Phase::Entering;
     assert(drain.drain() == 0);
-    sim = {}; mwx_softc congested;
-    --congested.sc_txwi.mt_nfree; visit(congested,149);
-    assert(sim.commands.empty() && sim.now == 1008000);
+    returning.sc_offchan.phase = Phase::Leaving;
+    returning.sc_offchan.awayMgmtInFlight = 0;
+    assert(drain.drain() == 0);
+
+    sim = {}; mwx_softc leaked;
+    --leaked.sc_txwi.mt_nfree;
+    assert(leaked.sc_txwi.mt_nfree + MT_PACKET_ID_FIRST == leaked.sc_txwi.mt_count - 1);
+    sim.savedFilter = sim.rf = UINT32_MAX & ~MT_WF_RFCR_DROP_OTHER_UC;
+    visit(leaked,149); sim.now += 250000; visit(leaked,149);
+    assert(leaked.sc_offchan.enters == 2 && leaked.sc_offchan.returns == 2 && !leaked.sc_offchan.fails);
+    sim = {}; sim.retainPmSlot = true;
+    bool sent;
+    MwxVisitRadio pm{&leaked};
+    assert(!pm.pm1(sent) && sent && sim.now == 1002000);
+    leaked.sc_awdl_completions.dataInFlight = 1;
+    assert(pm.pm1(sent) == ETIMEDOUT && sim.now == 1010000);
     sim = {}; mwx_softc failed; sim.errors = {ETIMEDOUT,0}; visit(failed,149);
     assert(failed.sc_offchan.enterTime.maximum == 500000 && failed.sc_offchan_late_mask == 2);
     assert(sim.commands.size() == 2 && sim.timing == std::vector<int>({149,157}) && sim.nulls[0]);
-    assert(!failed.sc_offchan.paused && failed.sc_offchan.retryAfter > sim.now);
+    assert(!failed.sc_offchan.paused && failed.sc_offchan.retryAfter == sim.now + 500000);
     for (int retry : {0,ETIMEDOUT}) {
         sim = {}; mwx_softc ret; sim.errors = {0,ETIMEDOUT,retry}; visit(ret,149);
         assert(sim.commands.size() == 3 && ret.sc_offchan.paused && ret.sc_offchan.lastErr == ETIMEDOUT);

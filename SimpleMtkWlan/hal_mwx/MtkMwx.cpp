@@ -456,6 +456,7 @@ struct mwx_txwi {
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
 	MwxAwdlTx			mt_awdl;
 	uint32_t			mt_awdl_epoch;
+	uint32_t			mt_awdl_mgmt_visit;
 	bool				mt_awdl_peer;
 	bool				mt_awdl_aggregate;
 	uint8_t				mt_awdl_away;
@@ -777,7 +778,7 @@ struct mwx_softc {
 	uint32_t		sc_rx_fill_fail;
 	struct {
 		uint32_t hdrTrans, fcs, icv, shortFrame, band;
-		uint32_t amsduErr, maxLen, tkip, amsduNoQos, amsduShort, amsduSublen;
+		uint32_t amsduErr, amsduErrU2m, maxLen, tkip, amsduNoQos, amsduShort, amsduSublen;
 	} sc_rx_drops;
 	uint32_t sc_rx_published_drops;
 	uint32_t		sc_rx_delivered;
@@ -1476,6 +1477,7 @@ mwx_stop(struct ifnet *ifp)
 
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
 	if (!mwx_offchan_stop_barrier(sc)) { splx(s); return; }
+	sc->sc_offchan.clearManagement();
 	sc->sc_offchan.home = 0;
 	sc->sc_offchan.paused = false;
 	sc->sc_offchan_bgscan = false;
@@ -2668,6 +2670,10 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 	mt->mt_awdl = awdlAnnouncement;
 	if (awdlAnnouncement == MwxAwdlTx::Data || awdlAnnouncement == MwxAwdlTx::GroupData)
 		++sc->sc_awdl_completions.dataInFlight;
+	else if (mt->mt_awdl_away) {
+		mt->mt_awdl_mgmt_visit = sc->sc_offchan.managementVisit;
+		++sc->sc_offchan.awayMgmtInFlight;
+	}
 	if (awdlAnnouncement == MwxAwdlTx::VerifiedService || awdlAnnouncement == MwxAwdlTx::Data)
 		mt->mt_awdl_epoch = sc->sc_awdl_channel_epoch;
 	if (awdlAnnouncement != MwxAwdlTx::None) {
@@ -4513,6 +4519,11 @@ mwx_txwi_put(struct mwx_softc *sc, struct mwx_txwi *mt)
 	if ((mt->mt_awdl == MwxAwdlTx::Data || mt->mt_awdl == MwxAwdlTx::GroupData) &&
 	    sc->sc_awdl_completions.dataInFlight > 0)
 		--sc->sc_awdl_completions.dataInFlight;
+	if (mt->mt_awdl_mgmt_visit) {
+		if (mt->mt_awdl_mgmt_visit == sc->sc_offchan.managementVisit)
+			--sc->sc_offchan.awayMgmtInFlight;
+		mt->mt_awdl_mgmt_visit = 0;
+	}
 	if (mt->mt_awdl_aggregate) {
 		mt->mt_awdl_aggregate = false;
 		auto &inFlight = sc->sc_awdl_peer.ba.inFlight;
@@ -5018,6 +5029,9 @@ mwx_dma_reset(struct mwx_softc *sc, int fullreset)
 		if ((rv = mwx_wfsys_reset(sc)) != 0)
 			return rv;
 
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	sc->sc_offchan.clearManagement();
+#endif
 	/* TX queues */
 	mwx_queue_reset(sc, &sc->sc_txq);
 	mwx_queue_reset(sc, &sc->sc_txmcuq);
@@ -8427,6 +8441,8 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 
 	if (rxd2 & MT_RXD2_NORMAL_AMSDU_ERR) {
 		++sc->sc_rx_drops.amsduErr;
+		if ((rxd3 & MT_RXD3_NORMAL_ADDR_TYPE_MASK) == MT_RXD3_NORMAL_U2M)
+			++sc->sc_rx_drops.amsduErrU2m;
 		MWX_RX_DROP_LOG(sc, "amsdu-err", -1, rxd0, rxd1, rxd2,
 		    rxd3, rxd4);
 		return -1;
@@ -11188,12 +11204,12 @@ MtkMwx::publishHealthDiagnostics()
 	mwxController()->setProperty("MTKWiFiRxFillFail", com->sc_rx_fill_fail, 32);
     if (com->sc_rx_fill_fail != com->sc_rx_published_drops) {
         const auto &d = com->sc_rx_drops;
-        char detail[256];
+        char detail[288];
         const auto known = d.hdrTrans + d.fcs + d.icv + d.shortFrame + d.band + d.amsduErr +
             d.maxLen + d.tkip + d.amsduNoQos + d.amsduShort + d.amsduSublen;
-        snprintf(detail, sizeof(detail), "hdr-trans=%u fcs=%u icv=%u short=%u band=%u amsduErr=%u "
+        snprintf(detail, sizeof(detail), "hdr-trans=%u fcs=%u icv=%u short=%u band=%u amsduErr=%u amsduErrU2m=%u "
                  "maxLen=%u tkip=%u amsduNoQos=%u amsduShort=%u amsduSublen=%u other=%u",
-                 d.hdrTrans, d.fcs, d.icv, d.shortFrame, d.band, d.amsduErr, d.maxLen, d.tkip,
+                 d.hdrTrans, d.fcs, d.icv, d.shortFrame, d.band, d.amsduErr, d.amsduErrU2m, d.maxLen, d.tkip,
                  d.amsduNoQos, d.amsduShort, d.amsduSublen, com->sc_rx_fill_fail - known);
         mwxController()->setProperty("MTKWiFiRxFillFailDetail", detail);
         com->sc_rx_published_drops = com->sc_rx_fill_fail;
@@ -12396,6 +12412,9 @@ IOReturn MtkMwx::transmitAwdlAnnouncement(const uint8_t *bytes, size_t length, M
 		return kIOReturnBadArgument;
 	const bool eligible = kind == MtkAwdl::TxKind::DataBaEligible;
 	const bool data = eligible || kind == MtkAwdl::TxKind::Data;
+	if ((data || kind == MtkAwdl::TxKind::GroupData) && sc->sc_offchan.phase == Phase::Away &&
+	    mwx_now_us() >= sc->sc_offchan.txUntil())
+		return kIOReturnNotReady;
 	const bool qos = data && bytes[0] == 0x88;
 	if (data && sc->sc_offchan.phase == Phase::Home) {
 		mwx_awdl_request_peer(sc, bytes + 4, channel);
@@ -12472,6 +12491,7 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 				counts.peerBaRxActiveTidMask |= 1u << tid;
 	}
 	const auto &he = com->sc_awdl_he;
+	counts.visitTxUntil = com->sc_offchan.txUntil();
 	counts.offchan = com->sc_offchan.enabled;
 	counts.offchan2g = com->sc_offchan.twoGHz;
 	counts.visitsAvailable = counts.offchan && com->sc_hwtype == MWX_HW_MT7922 &&

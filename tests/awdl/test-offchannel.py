@@ -14,6 +14,13 @@ def section(text, start, end):
 
 with tempfile.TemporaryDirectory(dir=root / "build") as tmp:
     out = Path(tmp)
+    (out / "accounting.inc").write_text(
+        section(driver, "enum class MwxAwdlTx :", "struct mwx_txwi {") +
+        "struct Txwi { MwxAwdlTx mt_awdl; uint8_t mt_awdl_away; uint32_t mt_awdl_mgmt_visit; };\n"
+        "void assign(mwx_softc *sc, Txwi *mt, MwxAwdlTx awdlAnnouncement) {\n" +
+        section(driver, "\tmt->mt_awdl_away = awdlAnnouncement", "\tif (awdlAnnouncement == MwxAwdlTx::VerifiedService") +
+        "}\nvoid release(mwx_softc *sc, Txwi *mt) {\n" +
+        section(driver, "\tif ((mt->mt_awdl == MwxAwdlTx::Data", "\tif (mt->mt_awdl_aggregate)") + "}\n")
     (out / "radio.inc").write_text(
         section(driver, "static bool\nmwx_offchan_split(", "#endif") +
         section(driver, "int\nmt7921_mcu_set_chan_info(", "/* hardcoded version") +

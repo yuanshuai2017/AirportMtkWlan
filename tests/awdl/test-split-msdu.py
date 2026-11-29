@@ -7,6 +7,11 @@ root = Path(__file__).resolve().parents[2]
 source = (root / "SimpleMtkWlan/hal_mwx/MtkMwx.cpp").read_text()
 helper = source.split("static int mwx_split_msdu_offset(", 1)[1].split("\n}\n", 1)[0]
 rx = source.split("\nmt7921_mac_fill_rx(struct mwx_softc *sc,", 1)[1].split("\n}\n", 1)[0]
+regs = (root / "SimpleMtkWlan/hal_mwx/if_mwxreg.h").read_text()
+macros = ("MT_RXD2_NORMAL_AMSDU_ERR", "MT_RXD3_NORMAL_ADDR_TYPE_MASK", "MT_RXD3_NORMAL_U2M")
+amsdu_defs = "\n".join(line for line in regs.splitlines()
+                       if line.startswith("#define") and line.split()[1] in macros)
+err_branch = rx[rx.index("\tif (rxd2 & MT_RXD2_NORMAL_AMSDU_ERR)"):rx.index("\tif (rxd2 & MT_RXD2_NORMAL_HDR_TRANS)")]
 split = rx[rx.index("\n\tif ((rxd4 & MT_RXD4_NORMAL_PAYLOAD_FORMAT)"):]
 pre = r"""
 #include <cassert>
@@ -28,12 +33,21 @@ static void m_adj(Packet *m, int n) {
 }
 static bool ieee80211_has_qos(ieee80211_frame *f) { return f->i_fc[0] == 0x88; }
 static unsigned ieee80211_get_hdrlen(ieee80211_frame *f) { return ieee80211_has_qos(f) ? 26 : 24; }
-struct Driver { struct { unsigned amsduNoQos, amsduShort, amsduSublen; } sc_rx_drops; };
+#define MWX_RX_DROP_LOG(...)
+struct Driver { struct { unsigned amsduNoQos, amsduShort, amsduSublen, amsduErr, amsduErrU2m; } sc_rx_drops; };
 struct Info { unsigned rxi_flags; };
 """
 tests = r"""
 int main() {
     Driver sc{};
+    for (unsigned type = 0; type < 4; ++type) {
+        const uint32_t descriptor = 0xf0000000U | (type << 16);
+        const auto prior = sc.sc_rx_drops.amsduErrU2m;
+        assert(checkAmsdu(&sc, 0, descriptor) == 0 && sc.sc_rx_drops.amsduErrU2m == prior);
+        assert(checkAmsdu(&sc, MT_RXD2_NORMAL_AMSDU_ERR, descriptor) < 0);
+        assert(sc.sc_rx_drops.amsduErr == type + 1);
+        assert(sc.sc_rx_drops.amsduErrU2m == prior + unsigned(type == 1));
+    }
     for (unsigned pad : {0,2}) for (unsigned tail : {0,1,2,3}) for (unsigned group : {0,1}) {
         Packet m; m.bytes.resize(26 + pad + 14 + 71 + tail);
         m.bytes[0] = 0x88; m.bytes[4] = 2;
@@ -62,7 +76,8 @@ for bit, counter in [("MT_RXD2_NORMAL_AMSDU_ERR", "amsduErr"), ("MT_RXD2_NORMAL_
 
 with tempfile.TemporaryDirectory(dir=root / "build", prefix="split-msdu-") as temp:
     cpp = Path(temp) / "split.cpp"
-    cpp.write_text(pre + "static int mwx_split_msdu_offset(" + helper + "\n}\n" +
+    cpp.write_text(pre + amsdu_defs + "\nint checkAmsdu(Driver *sc, uint32_t rxd2, uint32_t rxd3) {\n" +
+                   err_branch + "return 0;\n}\n" + "static int mwx_split_msdu_offset(" + helper + "\n}\n" +
                    "int fill(Driver *sc, Packet *m, unsigned rxd4, Info *rxi) {" + split + "\n}\n" + tests)
     exe = cpp.with_suffix("")
     subprocess.run(["clang++", "-std=c++14", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",

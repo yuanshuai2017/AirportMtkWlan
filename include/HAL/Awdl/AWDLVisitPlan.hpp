@@ -6,6 +6,7 @@
 namespace MtkAwdl {
 constexpr uint64_t visitPeriodUS = 65536;
 constexpr uint64_t visitLeadUS = 10000;
+constexpr uint64_t visitTxMarginUS = 15000;
 constexpr uint64_t peerTxHoldUS = 800000;
 
 inline bool visitSocialChannel(uint32_t channel, bool twoGHz)

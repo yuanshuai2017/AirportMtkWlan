@@ -31,6 +31,7 @@ struct State {
     bool enabled, syncEnabled, twoGHz, paused, cancelled, dwellTuned, homeTuned;
     uint8_t urgentChannel, lastAwayChannel;
     uint64_t urgentUntil, lastAwayData, visitEnd, awaySince, latestReturn;
+    uint32_t managementVisit, awayMgmtInFlight;
     bool activeVisit;
     uint16_t visitDwellMs;
     // Leave time for the five-millisecond TX drain and a same-band radio move.
@@ -47,6 +48,15 @@ struct State {
     }
     uint8_t physical() const {
         return phase == Phase::Home ? home : phase == Phase::Away ? away : 0;
+    }
+    uint64_t txUntil() const {
+        return phase == Phase::Away && !cancelled && visitEnd > MtkAwdl::visitTxMarginUS ?
+            visitEnd - MtkAwdl::visitTxMarginUS : 0;
+    }
+    void clearManagement() {
+        // A late TX_FREE from an earlier visit must not debit the current visit.
+        if (++managementVisit == 0) ++managementVisit;
+        awayMgmtInFlight = 0;
     }
     bool accepts(uint8_t ch) const {
         return ch != home && MtkAwdl::visitSocialChannel(ch, twoGHz);
@@ -80,7 +90,8 @@ struct State {
                 return beforeRun < beforeHome ? beforeRun : beforeHome;
             }
         }
-        return UINT64_MAX; // Low-power plan with no contiguous social slots.
+        if (homeBoundary == UINT64_MAX) return UINT64_MAX;
+        return homeBoundary > now + returnMarginUS ? homeBoundary - returnMarginUS : 0;
     }
     Visit plan(uint64_t now) const {
         constexpr auto period = MtkAwdl::visitPeriodUS;
@@ -99,7 +110,7 @@ struct State {
         const uint8_t ch = demandOnly ? demand : scheduled;
         if (!accepts(ch)) return {};
         const bool active = run || demand == ch;
-        const int activeLimitMs = run ? int(maxVisitUS / 1000) : 200;
+        const int activeLimitMs = run ? int(maxVisitUS / 1000) : 300;
         const auto dwell = active ? clamp(dwellTuned ? dwellMs : activeLimitMs, 20, activeLimitMs) : dwellMs;
         const auto gap = active ? clamp(homeTuned ? homeMs : 100, 100, 2000) : homeMs;
 
@@ -138,9 +149,11 @@ struct State {
         latestReturn = radio.now() + maxVisitUS - returnMarginUS;
         applyPlan(request);
         cancelled = false;
+        clearManagement();
         away = target;
         phase = Phase::Entering;
         radio.changed();
+        uint64_t retryUS = 100000;
         bool pmSent = false;
         int error = radio.drain();
         if (!error && !cancelled) {
@@ -152,6 +165,7 @@ struct State {
             const Channel visitChannel{target, 0, target};
             const bool crossBand = (base.primary <= 14) != (target <= 14);
             uint64_t start = radio.now();
+            retryUS = 500000;
             error = radio.move(visitChannel, crossBand);
             radio.restore(filter, target);
             enterTime.record(radio.now() - start);
@@ -184,7 +198,7 @@ struct State {
         if (error) {
             ++fails;
             if (!paused) lastErr = uint32_t(error);
-            retryAfter = homeSince + 500000;
+            retryAfter = homeSince + retryUS;
         }
         phase = Phase::Home;
         away = 0;

@@ -101,7 +101,7 @@ struct MwxVisitRadio {
         const auto end = now() + 5000;
         // On return, include pending management replies on the away channel.
         while (sc->sc_awdl_completions.dataInFlight || (sc->sc_offchan.phase == Phase::Leaving &&
-               sc->sc_txwi.mt_nfree + MT_PACKET_ID_FIRST != sc->sc_txwi.mt_count)) {
+               sc->sc_offchan.awayMgmtInFlight)) {
             auto t = now();
             if (t >= end) return EBUSY;
             sleepUntil(min(t + 1000, end));
@@ -111,19 +111,27 @@ struct MwxVisitRadio {
     int pm1(bool &sent) {
         sc->sc_offchan_pm_done = sc->sc_offchan_ack = false;
         sc->sc_offchan_tag_pm = true;
+        const u_int freeBefore = sc->sc_txwi.mt_nfree;
         sent = mwx_send_null_pm(sc, 1) == 0;
         sc->sc_offchan_tag_pm = false;
         const auto end = now() + 8000;
         int err = EIO;
+        u_int lastFree = freeBefore;
+        uint64_t settledAt = 0;
         while (sent && !sc->sc_offchan.cancelled) {
+            const auto t = now();
             if (sc->sc_offchan_pm_done) {
                 if (!sc->sc_offchan_ack) break;
-                if (sc->sc_txwi.mt_nfree + MT_PACKET_ID_FIRST == sc->sc_txwi.mt_count) {
+                const auto free = sc->sc_txwi.mt_nfree;
+                if (!settledAt || free != lastFree) {
+                    lastFree = free;
+                    settledAt = t + 2000;
+                }
+                if (!sc->sc_awdl_completions.dataInFlight && (free >= freeBefore || t >= settledAt)) {
                     err = 0;
                     break;
                 }
             }
-            auto t = now();
             if (t >= end) { err = ETIMEDOUT; break; }
             sleepUntil(min(t + 1000, end));
         }
@@ -142,7 +150,7 @@ struct MwxVisitRadio {
         return move ? move : path;
     }
     void restore(uint32_t filter, uint8_t ch) {
-        constexpr uint32_t bits = MT_WF_RFCR_DROP_OTHER_UC | MT_WF_RFCR_DROP_OTHER_BSS |
+        constexpr uint32_t bits = MT_WF_RFCR_DROP_OTHER_BSS |
             MT_WF_RFCR_DROP_A3_BSSID | MT_WF_RFCR_DROP_A3_MAC | MT_WF_RFCR_DROP_A2_BSSID |
             MT_WF_RFCR_DROP_MCAST | MT_WF_RFCR_DROP_BCAST | MT_WF_RFCR_DROP_MCAST_FILTERED;
         sc->sc_offchan_filter_bits |= filter & bits;

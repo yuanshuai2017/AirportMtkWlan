@@ -14,15 +14,17 @@ static const uint8_t dst[] = {2,2,3,4,5,6};
 struct AirportItlwm {
     MtkAwdl::AnnouncementCompletions counts{};
     uint8_t physical = 157;
+    unsigned submitUS = 0, flushes = 0;
     std::vector<uint8_t> sent;
     bool readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &out) { out = counts; return true; }
     int transmitAwdlAnnouncement(const uint8_t *frame, size_t, MtkAwdl::TxKind kind, uint8_t channel, bool) {
         if (physical == 149) assert(frame[0] == 0x08 && kind == MtkAwdl::TxKind::Data);
         assert(channel == physical);
         sent.push_back(channel);
+        nowUS += submitUS;
         return kIOReturnSuccess;
     }
-    void flushAwdlData() {}
+    void flushAwdlData() { ++flushes; }
 };
 
 struct MtkAWDLInterface {
@@ -73,6 +75,7 @@ struct MtkAWDLInterface {
 
 int main() {
     AirportItlwm radio;
+    radio.counts.visitTxUntil = UINT64_MAX;
     radio.counts.visitsAvailable = true;
     MtkAWDLInterface iface;
     auto pump = [&] { iface.dataPumpPending = false; iface.serviceData(&radio, nowUS); };
@@ -125,6 +128,19 @@ int main() {
         --radio.counts.dataInFlight;
         pump(); assert(!iface.dataQueued);
     }
+    // The first submission crosses the cutoff. Keep its successor queued across the return.
+    radio.counts.dataInFlight = 0;
+    radio.submitUS = 1;
+    radio.counts.visitTxUntil = nowUS + 1;
+    const auto sent = radio.sent.size();
+    const auto flushes = radio.flushes;
+    iface.enqueue(); iface.enqueue(); pump();
+    assert(nowUS == radio.counts.visitTxUntil && radio.sent.size() == sent + 1);
+    assert(iface.dataQueued == 1 && radio.flushes == flushes + 1);
+    pump(); ++nowUS; pump(); move(0); pump(); move(157); pump();
+    assert(iface.dataQueued == 1 && radio.sent.size() == sent + 1);
+    move(149); radio.counts.visitTxUntil = nowUS + 100000; pump();
+    assert(!iface.dataQueued && radio.sent.size() == sent + 2 && radio.sent.back() == 149);
     iface.hear(0, 6, nowUS);
     assert(!MtkAwdl::peerTxChannel(iface.observedPeers, dst, 157, 157, false, nowUS));
     assert(MtkAwdl::peerTxChannel(iface.observedPeers, dst, 157, 157, true, nowUS) == 6);

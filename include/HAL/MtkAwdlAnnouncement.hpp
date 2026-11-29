@@ -156,6 +156,7 @@ constexpr unsigned awdlPeerObservationLimit = 8;
 using UnicastAcks = DataPeerActivity<awdlPeerObservationLimit>;
 
 struct AnnouncementCompletions {
+    uint64_t visitTxUntil = 0;
     bool offchan = false, offchan2g = false, visitsAvailable = false;
     uint16_t dwellMs = 0, homeMs = 0;
     uint32_t sent = 0;
