@@ -458,7 +458,7 @@ struct mwx_txwi {
 	uint32_t			mt_awdl_epoch;
 	bool				mt_awdl_peer;
 	bool				mt_awdl_aggregate;
-	bool				mt_awdl_away;
+	uint8_t				mt_awdl_away;
 	uint64_t			mt_awdl_queue_time;
 #endif
 };
@@ -1343,9 +1343,9 @@ mwx_init_hw(struct ifnet *ifp)
 		int enable = 1, twoGHz = 0, dwell = 60, home = 250;
 		PE_parse_boot_argn("amtk_awdl_offchan", &enable, sizeof(enable));
 		PE_parse_boot_argn("amtk_awdl_offchan_2g", &twoGHz, sizeof(twoGHz));
-		PE_parse_boot_argn("amtk_awdl_offchan_dwell_ms", &dwell, sizeof(dwell));
-		PE_parse_boot_argn("amtk_awdl_offchan_home_ms", &home, sizeof(home));
 		auto &v = sc->sc_offchan;
+		v.dwellTuned = PE_parse_boot_argn("amtk_awdl_offchan_dwell_ms", &dwell, sizeof(dwell));
+		v.homeTuned = PE_parse_boot_argn("amtk_awdl_offchan_home_ms", &home, sizeof(home));
 		v.enabled = enable != 0;
 		v.twoGHz = twoGHz != 0;
 		v.dwellMs = v.clamp(dwell, 20, 300);
@@ -2025,6 +2025,7 @@ mwx_newstate_task(void *ptr)
 		sc->sc_offchan.paused = false;
 		sc->sc_offchan.home = 0;
 		sc->sc_offchan.retryAfter = 0;
+		sc->sc_offchan.lastAwayData = sc->sc_offchan.urgentUntil = 0;
 	}
 	if (ostate != nstate && (ostate == IEEE80211_S_RUN ||
 	    nstate == IEEE80211_S_AUTH || nstate == IEEE80211_S_RUN))
@@ -2660,7 +2661,8 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 	mt7921_mac_write_txwi(sc, m, ni, txp);
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
 	if (sc->sc_offchan_tag_pm) sc->sc_offchan_pm_index = mt->mt_idx;
-	mt->mt_awdl_away = awdlAnnouncement != MwxAwdlTx::None && sc->sc_offchan.phase == Phase::Away;
+	mt->mt_awdl_away = awdlAnnouncement != MwxAwdlTx::None && sc->sc_offchan.phase == Phase::Away ?
+	    sc->sc_offchan.away : 0;
 	mt->mt_awdl = awdlAnnouncement;
 	if (awdlAnnouncement == MwxAwdlTx::Data || awdlAnnouncement == MwxAwdlTx::GroupData)
 		++sc->sc_awdl_completions.dataInFlight;
@@ -3148,6 +3150,8 @@ mwx_offchan_split(struct mwx_softc *sc, mbuf_t m, uint8_t channel)
 	const size_t hdr = 26 + ((frame[1] & IEEE80211_FC1_ORDER) ? 4 : 0);
 	// fill_rx already removed the RXD pad and trimmed the payload to the subframe length.
 	if (n >= hdr + 14 && !(frame[1] & 0x44) && !memcmp(frame + 10, frame + hdr + 6, 6)) {
+		if (!memcmp(frame + hdr, sc->sc_awdl_mac, 6))
+			sc->sc_offchan.noteAwayData(channel, mwx_now_us());
 		memcpy(frame + 4, frame + hdr, 6);
 		frame[0] = 0x08;
 		frame[1] &= ~IEEE80211_FC1_ORDER;
@@ -3207,7 +3211,11 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 		    (wh->i_fc[0] == 0x08 || wh->i_fc[0] == 0x88) &&
 		    !(wh->i_fc[1] & 3) && !memcmp(wh->i_addr3, awdlBssid, sizeof(awdlBssid))) {
 			auto &v = sc->sc_offchan;
-			if (v.phase == Phase::Away && v.away == rxi.rxi_chan) ++v.rx;
+			if (v.phase == Phase::Away && v.away == rxi.rxi_chan) {
+				++v.rx;
+				if (IEEE80211_ADDR_EQ(wh->i_addr1, sc->sc_awdl_mac))
+					v.noteAwayData(v.away, mwx_now_us());
+			}
 			if (v.enabled && (v.phase == Phase::Home || v.phase == Phase::Entering) &&
 			    rxi.rxi_chan == sc->sc_awdl_tx_channel && IEEE80211_ADDR_EQ(wh->i_addr1, sc->sc_awdl_mac)) {
 				v.lastHomeData = mwx_now_us();
@@ -9244,7 +9252,11 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 			const auto status = (txval & MT_TX_FREE_STATUS_MASK) >> 13;
 			const bool verified = mt->mt_awdl == MwxAwdlTx::VerifiedService;
 			const bool service = verified || mt->mt_awdl == MwxAwdlTx::Service;
-			if (mt->mt_awdl_away && !status) ++sc->sc_offchan.tx;
+			if (mt->mt_awdl_away && !status) {
+				++sc->sc_offchan.tx;
+				if (mt->mt_awdl == MwxAwdlTx::Data)
+					sc->sc_offchan.noteAwayData(mt->mt_awdl_away, mwx_now_us());
+			}
 			counts.lastStatus = status;
 			if (mt->mt_awdl == MwxAwdlTx::Data || mt->mt_awdl == MwxAwdlTx::GroupData) {
 				awdlDataReleased = true;
@@ -12252,7 +12264,7 @@ mwx_awdl_associated_width(struct mwx_softc *sc, struct ieee80211_node *node, uin
 
 #include "MtkMwxOffchannel.inc"
 
-uint8_t MtkMwx::getAwdlChannel(bool &allowed, uint8_t *visitHome)
+uint8_t MtkMwx::getAwdlChannel(bool &allowed, uint8_t *visitHome, uint8_t *windowChannel)
 {
 	allowed = false;
 	auto *sc = com;
@@ -12269,6 +12281,7 @@ uint8_t MtkMwx::getAwdlChannel(bool &allowed, uint8_t *visitHome)
 		return 0;
 	auto &v = sc->sc_offchan;
 	if (visitHome) *visitHome = v.phase == Phase::Home ? 0 : v.home;
+	if (windowChannel) *windowChannel = v.windowChannel();
 	if (v.phase != Phase::Home) {
 		allowed = v.phase == Phase::Away;
 		return v.physical();
@@ -12427,6 +12440,8 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 	const auto &he = com->sc_awdl_he;
 	counts.offchan = com->sc_offchan.enabled;
 	counts.offchan2g = com->sc_offchan.twoGHz;
+	counts.visitsAvailable = counts.offchan && com->sc_hwtype == MWX_HW_MT7922 &&
+	    !com->sc_offchan.paused && com->sc_offchan.home;
 	counts.dwellMs = com->sc_offchan.dwellMs;
 	counts.homeMs = com->sc_offchan.homeMs;
 	counts.heEnabled = he.enabled;
@@ -12554,8 +12569,8 @@ IOReturn MtkMwx::tuneAwdlPeer(const MtkAwdl::PeerTuneRequest &req)
 			else if (v.phase == Phase::Home) mwx_offchan_release_filter(sc);
 		}
 		if (req.setOffchan2g) v.twoGHz = req.offchan2g;
-		if (req.dwellMs) v.dwellMs = req.dwellMs;
-		if (req.homeMs) v.homeMs = req.homeMs;
+		if (req.dwellMs) { v.dwellMs = req.dwellMs; v.dwellTuned = true; }
+		if (req.homeMs) { v.homeMs = req.homeMs; v.homeTuned = true; }
 		mwx_offchan_cancel(sc);
 		mwx_offchan_publish(sc);
 		if (!hasConfigChange && !req.setHe && !req.setWtblPatch) return kIOReturnSuccess;

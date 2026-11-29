@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cstring>
 #include <vector>
+#include <HAL/Awdl/AWDLVisitPlan.hpp>
 #include <cstdint>
 
 using IOReturn = int;
@@ -30,7 +31,10 @@ static bool IOLockTryLock(void *) {
     ++locks; return true;
 }
 using IOService = OSObject;
-struct AirportItlwm : IOService { void serviceAwdlSlots(const uint8_t *) {} };
+struct AirportItlwm : IOService {
+    uint64_t servicedAt{};
+    void serviceAwdlSlots(const uint8_t *, uint8_t = 0, uint64_t = 0) { servicedAt = clockUS(); }
+};
 #define OSDynamicCast(t,o) dynamic_cast<t *>(o)
 using IOOptionBits = unsigned;
 struct IO80211AWDLProtocol : OSObject {
@@ -89,7 +93,11 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
     Loop loop, *workLoop = &loop;
     void *configurationLock = this;
     bool hardwareMacActive = false, nativeStarted = true;
-    uint8_t infraChannel = 0, activeChannel = 149;
+    uint8_t infraChannel = 0, activeChannel = 149, transitionChannel = 0;
+    uint8_t visitSlots[16]{}, urgentChannel = 0;
+    uint64_t urgentUntil = 0;
+    AirportItlwm controller;
+    IOService *getProvider() { return &controller; }
     uint64_t appliedHardwareMac = 2, lastAwStartUS = 0;
     unsigned awStartPosted = 0;
     void setProperty(const char *, unsigned, unsigned) {}
@@ -126,10 +134,23 @@ int main() {
     tick(first+131072+20000); assert(i.payload[0] == 4);
     tick(first+196608); assert(i.awStartPosted == 3 && i.timer.delay == 9760);
     tick(first+196608+9760); assert(i.awStartPosted == 4 && i.payload[0] == 8);
+    // The lead tick queues the next visit without posting an extra window event.
+    const auto next = first + 4 * 65536;
+    tick(next - 10000);
+    assert(i.controller.servicedAt == next - 10000 && i.timer.delay == 10000 && i.awStartPosted == 4);
+    i.visiting = true;
+    i.activeChannel = 0;
+    i.transitionChannel = 149;
+    tick(next);
+    assert(i.lastAwPostUS == next && i.awStartPosted == 5 && i.payload[28] == 149);
+    i.transitionChannel = 157;
+    tick(next + 65536);
+    assert(i.lastAwPostUS == next + 65536 && i.awStartPosted == 6 && i.payload[28] == 157);
+    assert(i.payload[0] == 16 && i.timer.delay == 65536 - 10000);
     i.loop.irq = true;
     IOService provider; bool defer = false;
     assert(i.didTerminate(&provider,7,&defer) && defer && i.openAwEndUS && !i.terminations);
-    i.loop.irq = false; tick(first+220000);
+    i.loop.irq = false; tick(next + 65537);
     assert(!i.openAwEndUS && i.ids.back()==43 && i.terminations==1 && i.awStartPosted==i.awEndPosted);
     assert(i.references == 1 && provider.references == 1);
 }

@@ -17,11 +17,12 @@ struct mbuf {unsigned char* raw;size_t len,off;};
 #define __MAC_26_0 260000
 #include <HAL/MtkAwdlAnnouncement.hpp>
 enum class MwxAwdlTx : uint8_t { None, Sync, Service, VerifiedService, Data, GroupData, BaAction, BaRequest };
-struct mwx_txwi {int mt_busy; MwxAwdlTx mt_awdl; uint32_t mt_awdl_epoch; uint64_t mt_awdl_queue_time; bool mt_awdl_peer, mt_awdl_aggregate; mbuf *mt_mbuf; bool mt_awdl_away;};
-enum class Phase { Home, Entering };
+struct mwx_txwi {int mt_busy; MwxAwdlTx mt_awdl; uint32_t mt_awdl_epoch; uint64_t mt_awdl_queue_time; bool mt_awdl_peer, mt_awdl_aggregate; mbuf *mt_mbuf; uint8_t mt_awdl_away;};
+#include "MtkMwxOffchannel.hpp"
+using MwxOffchannel::Phase;
 void wakeup(void*) {}
 struct mwx_softc {
- struct { Phase phase; unsigned tx; } sc_offchan;
+ MwxOffchannel::State sc_offchan;
  unsigned sc_offchan_pm_index = 0; bool sc_offchan_ack, sc_offchan_pm_done;
  int sc_txq;
  struct { uint8_t fixedMcs; } sc_awdl_he;
@@ -172,16 +173,19 @@ int main(int argc,char**argv){
  assert(counts.verifiedCompletionLastUS==500 && counts.verifiedCompletionMaxUS==500);
 
  // A delayed ACK on the previous channel cannot sustain the current peer.
- auto ack = [](mwx_softc &device, const uint8_t *mac, uint32_t epoch) {
+ auto ack = [](mwx_softc &device, const uint8_t *mac, uint32_t epoch, uint8_t away = 0) {
   auto tx = packet(24), completion = packet(12);
   memcpy(mtod(tx,uint8_t*)+4,mac,6);
   auto txFree=mtod(completion,uint32_t*);
   txFree[0]=1u<<16;
   txFree[2]=7u<<16;
-  device.sc_txwi.mt_data[7]={1,MwxAwdlTx::Data,epoch,0,false,false,tx};
+  device.sc_txwi.mt_data[7]={1,MwxAwdlTx::Data,epoch,0,false,false,tx,away};
   mwx_mac_tx_free(&device,completion);
  };
- ack(sc,other,9);
+ assert(!sc.sc_offchan.lastAwayData);
+ ack(sc,other,9,149);
+ assert(sc.sc_offchan.phase == Phase::Home && sc.sc_offchan.lastAwayChannel == 149 &&
+        sc.sc_offchan.lastAwayData == 1000);
  assert(!counts.unicastAcks.lastActive(other));
  ack(sc,other,10);
  assert(counts.unicastAcks.lastActive(other)==1000); // Also track fallback Data without a WCID.
@@ -190,5 +194,5 @@ int main(int argc,char**argv){
 '''
 tmp=tempfile.TemporaryDirectory(prefix='mtk-tx-test-');art=Path(tmp.name)
 cpp=art/'free-test.cpp';exe=art/'free-test';cpp.write_text(pre+f+main)
-subprocess.run(['clang++','-std=c++14','-fsanitize=address,undefined','-g','-I',str(b.parents[1]/'include'),str(cpp),'-o',str(exe)],check=True)
+subprocess.run(['clang++','-std=c++14','-fsanitize=address,undefined','-g','-I',str(b.parents[1]/'include'),'-I',str(b.parents[1]/'SimpleMtkWlan/hal_mwx'),str(cpp),'-o',str(exe)],check=True)
 raise SystemExit(subprocess.run([str(exe)]+(['baseline'] if len(sys.argv)>2 else [])).returncode)

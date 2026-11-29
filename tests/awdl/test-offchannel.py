@@ -21,6 +21,6 @@ with tempfile.TemporaryDirectory(dir=root / "build") as tmp:
         section(worker, "static bool\nmwx_offchan_ready(", "static void\nmwx_offchan_task("))
     exe = out / "visit"
     subprocess.run(["clang++", "-std=c++14", "-Wall", "-Wextra", "-Werror",
-                    "-fsanitize=address,undefined", "-I", str(out), "-I", str(hal),
+                    "-fsanitize=address,undefined", "-I", str(out), "-I", str(hal), "-I", str(root / "include"),
                     str(Path(__file__).with_name("offchannel.cpp")), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

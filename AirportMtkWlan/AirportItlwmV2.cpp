@@ -2292,10 +2292,10 @@ IOReturn AirportItlwm::setAwdlMacAddress(const uint8_t *mac, bool enable)
     return fHalService->setAwdlMacAddress(mac, enable);
 }
 
-uint8_t AirportItlwm::getAwdlChannel(bool &allowed, uint8_t *visitHome)
+uint8_t AirportItlwm::getAwdlChannel(bool &allowed, uint8_t *visitHome, uint8_t *windowChannel)
 {
     allowed = false;
-    return fHalService ? fHalService->getAwdlChannel(allowed, visitHome) : 0;
+    return fHalService ? fHalService->getAwdlChannel(allowed, visitHome, windowChannel) : 0;
 }
 
 bool AirportItlwm::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &counts)
@@ -2329,9 +2329,9 @@ void AirportItlwm::observeAwdlData(mbuf_t packet, uint32_t channel)
     IOLockUnlock(awdlRegistrationLock);
 }
 
-void AirportItlwm::serviceAwdlSlots(const uint8_t *slots)
+void AirportItlwm::serviceAwdlSlots(const uint8_t *slots, uint8_t urgent, uint64_t until)
 {
-    if (fHalService) fHalService->serviceAwdlSlots(slots);
+    if (fHalService) fHalService->serviceAwdlSlots(slots, urgent, until);
 }
 
 void mtkAwdlChannelChanged(IOEthernetController *owner)

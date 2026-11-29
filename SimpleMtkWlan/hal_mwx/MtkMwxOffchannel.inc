@@ -49,6 +49,8 @@ mwx_offchan_stop_barrier(struct mwx_softc *sc)
         auto *sc = static_cast<struct mwx_softc *>(arg);
         auto &v = sc->sc_offchan;
         bzero(v.slots, sizeof(v.slots));
+        v.syncEnabled = false;
+        v.lastAwayData = v.urgentUntil = 0;
         if (v.phase == Phase::Home) return kIOReturnSuccess;
         mwx_offchan_cancel(sc);
         auto *ih = static_cast<pci_intr_handle_t>(sc->sc_ih);
@@ -77,10 +79,11 @@ mwx_offchan_ready(struct mwx_softc *sc)
 }
 
 static bool
-mwx_offchan_due(struct mwx_softc *sc, uint8_t &ch, uint64_t &end)
+mwx_offchan_due(struct mwx_softc *sc, MwxOffchannel::Visit &visit)
 {
     auto &v = sc->sc_offchan;
-    if (!v.due(mwx_now_us(), ch, end) || !mwx_offchan_ready(sc)) return false;
+    if (!v.due(mwx_now_us(), visit) || !mwx_offchan_ready(sc)) return false;
+    const auto ch = visit.channel;
     const auto &channel = sc->sc_ic.ic_channels[ch];
     return channel.ic_freq == (ch == 6 ? 2437 : 5000 + 5 * ch) &&
         !(channel.ic_flags & (IEEE80211_CHAN_DFS | IEEE80211_CHAN_PASSIVE)) &&
@@ -171,14 +174,13 @@ mwx_offchan_task(void *arg)
     ih->workloop->runAction([](OSObject *, void *arg, void *, void *, void *) -> IOReturn {
         auto *sc = static_cast<struct mwx_softc *>(arg);
         auto *ih = static_cast<pci_intr_handle_t>(sc->sc_ih);
-        uint64_t end;
-        uint8_t target;
-        if (ih->workloop->onThread() || !mwx_offchan_due(sc, target, end)) return kIOReturnSuccess;
+        MwxOffchannel::Visit visit{};
+        if (ih->workloop->onThread() || !mwx_offchan_due(sc, visit)) return kIOReturnSuccess;
         auto &v = sc->sc_offchan;
         MwxOffchannel::Channel home{v.home, 0, v.home};
         mwx_node_chan_width(sc->sc_ic.ic_bss, &home.width, &home.center);
         MwxVisitRadio radio{sc};
-        v.visit(radio, home, target, end);
+        v.visit(radio, home, visit);
         if (!v.enabled) mwx_offchan_release_filter(sc);
         if (sc->sc_offchan_stop) {
             sc->sc_offchan_stop = false;
@@ -213,7 +215,7 @@ mwx_offchan_task(void *arg)
     }, ih, sc);
 }
 
-void MtkMwx::serviceAwdlSlots(const uint8_t *slots)
+void MtkMwx::serviceAwdlSlots(const uint8_t *slots, uint8_t urgent, uint64_t until)
 {
     auto *sc = com;
     if (!sc || sc->sc_hwtype != MWX_HW_MT7922 || !getMainWorkLoop()->inGate()) return;
@@ -221,17 +223,29 @@ void MtkMwx::serviceAwdlSlots(const uint8_t *slots)
     if ((v.rx != sc->sc_offchan_published_rx || v.tx != sc->sc_offchan_published_tx) &&
         mwx_now_us() - sc->sc_offchan_published_us >= 100000)
         mwx_offchan_publish(sc);
+    v.syncEnabled = slots != nullptr;
+    v.urgentChannel = urgent;
+    v.urgentUntil = until;
     if (!slots || !v.enabled) {
+        v.urgentChannel = v.lastAwayChannel = 0;
         bzero(v.slots, sizeof(v.slots));
         mwx_offchan_cancel(sc);
         return;
     }
-    memcpy(v.slots, slots, sizeof(v.slots));
-    uint8_t ch;
-    auto now = mwx_now_us();
+    const bool changed = memcmp(v.slots, slots, sizeof(v.slots)) != 0;
+    if (changed) memcpy(v.slots, slots, sizeof(v.slots));
+    const auto now = mwx_now_us();
     if (v.phase != Phase::Home) {
-        v.runEnd(now, ch);
-        if (ch != v.away || !mwx_offchan_ready(sc)) mwx_offchan_cancel(sc);
+        if (!mwx_offchan_ready(sc)) mwx_offchan_cancel(sc);
+        else if (changed) {
+            const auto plan = v.plan(now);
+            if (plan.channel != v.away) mwx_offchan_cancel(sc);
+            else {
+                const auto previousEnd = v.visitEnd;
+                v.applyPlan(plan);
+                if (v.visitEnd < previousEnd) wakeup(&v);
+            }
+        }
         return;
     }
     auto home = sc->sc_awdl_tx_channel;
@@ -240,7 +254,7 @@ void MtkMwx::serviceAwdlSlots(const uint8_t *slots)
         v.homeSince = now;
         mwx_offchan_publish(sc);
     }
-    uint64_t end;
-    if (mwx_offchan_due(sc, ch, end))
+    MwxOffchannel::Visit visit{};
+    if (mwx_offchan_due(sc, visit))
         task_add(sc->sc_nswq, &sc->sc_offchan_task);
 }

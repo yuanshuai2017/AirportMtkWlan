@@ -300,7 +300,8 @@ struct ieee80211com {
 struct mwx_vif { uint8_t idx = 0, wmm_idx = 0; };
 enum class Phase { Home, Entering, Away, Leaving };
 struct mwx_softc {
-    struct { Phase phase{}; bool enabled{}; uint8_t away{}; unsigned rx{}; uint64_t lastHomeData{}; } sc_offchan;
+    struct { Phase phase{}; bool enabled{}; uint8_t away{}; unsigned rx{}; uint64_t lastHomeData{};
+        void noteAwayData(uint8_t, uint64_t) {} } sc_offchan;
     uint8_t sc_awdl_tx_channel = 0, sc_awdl_mac[6]{};
     bool sc_offchan_bgscan = false;
     ieee80211com sc_ic;

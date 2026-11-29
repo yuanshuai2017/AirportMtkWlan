@@ -22,7 +22,7 @@ public:
     void observeAction(IO80211Controller *, mbuf_t, uint32_t channel, int32_t rssi);
     IOReturn enableIPv6(AirportItlwm *);
     void observeData(mbuf_t, uint32_t);
-    void scheduleDataPump();
+    void scheduleDataPump(bool channelChanged = false);
     void radioChanged(AirportItlwm *);
     void publishCompletions(AirportItlwm *);
     bool didTerminate(IOService *, IOOptionBits, bool *) override;
@@ -128,6 +128,9 @@ private:
     void refreshChannel(AirportItlwm *);
     uint8_t visitSlots[16] = {};
     bool visiting = false;
+    uint8_t transitionChannel = 0, urgentChannel = 0;
+    uint64_t urgentUntil = 0;
+    bool serviceVisitPlan(AirportItlwm *);
     MtkAwdl::AnnouncementSchedule homeAnnouncements{};
     uint8_t infraChannel = 0;
     uint8_t activeChannel = 0;
@@ -141,7 +144,12 @@ private:
     static void dataPumpFired(OSObject *, IOTimerEventSource *);
     static uint64_t clockUS();
     enum { dataDoneCapacity = 128, dataCapacity = 256 };
-    struct DataFrame { uint16_t length; uint8_t bytes[MtkAwdl::ethernetMax]; };
+    struct DataFrame {
+        uint64_t queuedUS;
+        uint16_t length;
+        uint8_t heldForChannel;
+        uint8_t bytes[MtkAwdl::ethernetMax];
+    };
     DataFrame *dataFrames = nullptr;
     IOSkywalkPacket *dataDone[dataDoneCapacity] = {};
     static constexpr uint64_t kDataResumeLateUS = 4000;
@@ -169,6 +177,7 @@ private:
     uint32_t dataRejected = 0;
     uint32_t dataTxQueued = 0;
     uint32_t dataAckQueued = 0;
+    uint32_t offchanTxHeld = 0, offchanTxFlushed = 0;
     uint32_t dataRxSeen = 0;
     uint32_t dataRxUnicast = 0;
     uint32_t dataRxMulticast = 0;

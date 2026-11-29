@@ -6,6 +6,7 @@
 #include <Airport/macOS26/IO80211ManagementBuffer.h>
 #include <Airport/macOS26/IOSkywalkPacketView.h>
 #include <HAL/MtkAwdlActionFrame.hpp>
+#include <HAL/Awdl/AWDLVisitPlan.hpp>
 #include <HAL/MtkAwdlDiagnostics.hpp>
 #include <libkern/sysctl.h>
 
@@ -979,6 +980,7 @@ void MtkAWDLInterface::publishWindowState(uint64_t now)
 void MtkAWDLInterface::radioChanged(AirportItlwm *controller)
 {
     refreshChannel(controller);
+    if (activeChannel) scheduleDataPump(true);
     if (announcementTimer) announcementTimer->setTimeoutUS(1);
 }
 
@@ -986,7 +988,7 @@ void MtkAWDLInterface::refreshChannel(AirportItlwm *controller)
 {
     bool allowed = false;
     uint8_t home = 0;
-    const uint8_t channel = controller->getAwdlChannel(allowed, &home);
+    const uint8_t channel = controller->getAwdlChannel(allowed, &home, &transitionChannel);
     if (home || (visiting && channel == infraChannel && allowed)) {
         if (home && !visiting) homeAnnouncements = announcements;
         if (!home) announcements = homeAnnouncements;
@@ -1109,11 +1111,14 @@ void MtkAWDLInterface::dispatchAwWindow(OSObject *owner, IOTimerEventSource *sou
     if (self->windowStopping || !self->nativeStarted || self->isInactive() ||
         source != self->awWindowTimer || !self->workLoop || !self->workLoop->inGate() ||
         self->workLoop->onThread()) return;
-    constexpr uint64_t period = 65536;
+    constexpr uint64_t period = MtkAwdl::visitPeriodUS;
     constexpr uint64_t minimumInterval = period - 10240;
     const uint64_t now = clockUS();
     const uint64_t start = now - now % period;
-    source->setTimeoutUS(unsigned(start + period - now));
+    const uint64_t nextBoundary = start + period;
+    const uint64_t lead = nextBoundary - MtkAwdl::visitLeadUS;
+    const bool leadTick = now >= lead;
+    source->setTimeoutUS(unsigned((leadTick ? nextBoundary : lead) - now));
     if (self->infraChannel && self->lastWindowSampleUS)
         self->infraElapsedUS += now - self->lastWindowSampleUS;
     self->lastWindowSampleUS = now;
@@ -1128,24 +1133,27 @@ void MtkAWDLInterface::dispatchAwWindow(OSObject *owner, IOTimerEventSource *sou
     self->configuration.readSyncState(&sync);
     self->configuration.electionParams.read(&election);
     const auto generation = self->syncDisableGeneration;
+    uint8_t slots[sizeof(self->visitSlots)];
+    if (leadTick) memcpy(slots, self->visitSlots, sizeof(slots));
     IOLockUnlock(self->configurationLock);
-    const bool ready = enabled.enabled && self->hardwareMacActive &&
-        (self->activeChannel || self->visiting);
+    if (leadTick) {
+        if (auto *controller = OSDynamicCast(AirportItlwm, self->getProvider()))
+            controller->serviceAwdlSlots(enabled.enabled ? slots : nullptr, self->urgentChannel, self->urgentUntil);
+    }
+    const uint8_t channel = self->activeChannel ? self->activeChannel :
+        self->visiting ? self->transitionChannel : 0;
+    const bool ready = enabled.enabled && self->hardwareMacActive && channel;
     if (self->openAwEndUS && (!ready || now >= self->openAwEndUS ||
                               generation != self->observedDisableGeneration))
         self->postAwEnd();
     self->observedDisableGeneration = generation;
     if (!ready || self->windowStopping || !self->nativeStarted || self->isInactive()) return;
-    if (!self->activeChannel) {
-        source->setTimeoutUS(2000);
-        return;
-    }
+    if (leadTick) return;
     if (self->awStartPosted && start == self->lastAwStartUS) return;
     if (self->awStartPosted && now - self->lastAwPostUS < minimumInterval) {
         source->setTimeoutUS(unsigned(self->lastAwPostUS + minimumInterval - now));
         return;
     }
-    const uint8_t channel = self->activeChannel;
     const uint16_t number = uint16_t((start / period) * 4);
     struct AwStart {
         uint32_t number, state;
@@ -1506,18 +1514,24 @@ void MtkAWDLInterface::syncHardwareMac(AirportItlwm *controller)
     setProperty("MtkAwdlDevActive", hardwareMacActive);
 }
 
-void MtkAWDLInterface::syncIPv6State(AirportItlwm *controller)
+bool MtkAWDLInterface::serviceVisitPlan(AirportItlwm *controller)
 {
-    if (!controller || !nativeStarted || !configurationLock || !workLoop || !workLoop->inGate())
-        return;
     apple80211_awdl_sync_enabled request = {};
     IOLockLock(configurationLock);
     configuration.readSyncEnabled(&request);
     uint8_t slots[sizeof(visitSlots)];
     memcpy(slots, visitSlots, sizeof(slots));
     IOLockUnlock(configurationLock);
-    controller->serviceAwdlSlots(request.enabled && !windowStopping ? slots : nullptr);
-    const bool want = dataLinkGrace.shouldRun(activeChannel != 0 || visiting, request.enabled != 0,
+    controller->serviceAwdlSlots(request.enabled && !windowStopping ? slots : nullptr, urgentChannel, urgentUntil);
+    return request.enabled;
+}
+
+void MtkAWDLInterface::syncIPv6State(AirportItlwm *controller)
+{
+    if (!controller || !nativeStarted || !configurationLock || !workLoop || !workLoop->inGate())
+        return;
+    const bool enabled = serviceVisitPlan(controller);
+    const bool want = dataLinkGrace.shouldRun(activeChannel != 0 || visiting, enabled,
                                              ipv6Enabled, clockUS());
     if (want && !ipv6Enabled) {
         if (!dataFrames)
@@ -1547,6 +1561,8 @@ void MtkAWDLInterface::syncIPv6State(AirportItlwm *controller)
         dataPause = {};
         dataRejected += dataQueued;
         dataQueued = 0;
+        urgentChannel = 0;
+        urgentUntil = 0;
         drainDataCompletions();
         for (auto *q : queues)
             if (q)
@@ -1555,8 +1571,8 @@ void MtkAWDLInterface::syncIPv6State(AirportItlwm *controller)
         (void)itlReportLinkQuality(this, 0);
         setRunningState(false);
         setProperty("MtkAwdlDataLinkDowns", ++dataLinkDowns, 32);
-        setProperty("MtkAwdlDataLinkDownReason", request.enabled ? "radio unavailable" : "sync disabled");
-        IOLog("MTK AWDL: IPv6 link down channel=%u sync=%u\n", activeChannel, request.enabled);
+        setProperty("MtkAwdlDataLinkDownReason", enabled ? "radio unavailable" : "sync disabled");
+        IOLog("MTK AWDL: IPv6 link down channel=%u sync=%u\n", activeChannel, enabled);
         setProperty("MtkAwdlIPv6Enabled", false);
         setProperty("MtkAwdlQueuesEnabled", false);
     }
@@ -1652,6 +1668,7 @@ UInt32 MtkAWDLInterface::acceptTransmit(OSObject *owner, IOSkywalkTxSubmissionQu
         return 0;
     }
     unsigned accepted = 0;
+    const auto now = clockUS();
     for (; accepted < count && self->dataDoneCount + self->dataCompletingCount < dataDoneCapacity &&
            self->dataQueued < dataCapacity; ++accepted) {
         if (!packets[accepted])
@@ -1664,6 +1681,8 @@ UInt32 MtkAWDLInterface::acceptTransmit(OSObject *owner, IOSkywalkTxSubmissionQu
             length <= 2048U - offset && length >= 54 && length <= MtkAwdl::ethernetMax;
         if (valid) {
             auto &slot = self->dataFrames[(self->dataHead + self->dataQueued) % dataCapacity];
+            slot.queuedUS = now;
+            slot.heldForChannel = 0;
             slot.length = uint16_t(length);
             memcpy(slot.bytes, base + offset, length);
             ++self->dataQueued;
@@ -1706,9 +1725,9 @@ void MtkAWDLInterface::resumeTxQueueIfNeeded()
     }
 }
 
-void MtkAWDLInterface::scheduleDataPump()
+void MtkAWDLInterface::scheduleDataPump(bool channelChanged)
 {
-    if (!ipv6Enabled || (!dataDoneCount && (!activeChannel || !dataQueued || dataPause.paused)) ||
+    if (!ipv6Enabled || (!dataDoneCount && (!activeChannel || !dataQueued || (dataPause.paused && !channelChanged))) ||
         isInactive())
         return;
     if (!dataPump) {
@@ -1761,6 +1780,31 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
     MtkAwdl::AnnouncementCompletions counts;
     const bool haveCounts = controller->readAwdlAnnouncementCompletions(counts);
     now = clockUS();
+    uint8_t cachedDst[6] = {};
+    uint8_t preferred = 0;
+    auto holdHead = [&]() {
+        auto &head = dataFrames[dataHead];
+        if (!counts.visitsAvailable || (head.bytes[0] & 1)) return false;
+        if (memcmp(cachedDst, head.bytes, sizeof(cachedDst))) {
+            preferred = MtkAwdl::peerTxChannel(observedPeers, head.bytes, infraChannel,
+                                               activeChannel, counts.offchan2g, now);
+            memcpy(cachedDst, head.bytes, sizeof(cachedDst));
+        }
+        if (!MtkAwdl::holdPeerTx(preferred, activeChannel, head.queuedUS, now)) return false;
+        if (!head.heldForChannel)
+            setProperty("MtkAwdlOffchanTxHeld", ++offchanTxHeld, 32);
+        head.heldForChannel = preferred;
+        if (preferred != infraChannel && (urgentChannel != preferred ||
+                                          urgentUntil != head.queuedUS + MtkAwdl::peerTxHoldUS)) {
+            urgentChannel = preferred;
+            urgentUntil = head.queuedUS + MtkAwdl::peerTxHoldUS;
+            serviceVisitPlan(controller);
+        }
+        return true;
+    };
+    if (holdHead()) return;
+    urgentChannel = 0;
+    urgentUntil = 0;
     if (const auto *destination = queuedUnicastPeer())
         bindTimingPeer(destination, now);
     if (haveCounts && counts.peerWcidActive)
@@ -1816,10 +1860,12 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
             if (destination && memcmp(destination, timingPeer, 6))
                 break;  // Rebind and recalculate the window at the next pump.
         }
+        if (holdHead()) break;
         const auto &slot = dataFrames[dataHead];
         const auto *ethernet = slot.bytes;
         const bool group = ethernet[0] & 1;
-        const bool probing = probingAfterPause || (unknownTiming && !dataActivity.recent(ethernet, now));
+        const bool matchedHold = slot.heldForChannel == activeChannel;
+        const bool probing = probingAfterPause || (unknownTiming && !matchedHold && !dataActivity.recent(ethernet, now));
         if (probing && !probeCanRefill)
             break;
         const bool dedicated = !group && haveCounts && counts.peerWcidActive &&
@@ -1849,6 +1895,8 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         if (result == kIOReturnBusy || result == kIOReturnNotReady)
             break;
         if (result == kIOReturnSuccess) {
+            if (matchedHold)
+                setProperty("MtkAwdlOffchanTxFlushed", ++offchanTxFlushed, 32);
             if (clearedEct1) {
                 ++dataEct1Cleared;
                 if (dataEct1Cleared <= 16 || !(dataEct1Cleared % 16))
@@ -2245,6 +2293,8 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
         peerFirmwareBaseline = lastCompletions.verifiedServiceSent;
     }
     setRunningState(false);
+    setProperty("MtkAwdlOffchanTxHeld", offchanTxHeld, 32);
+    setProperty("MtkAwdlOffchanTxFlushed", offchanTxFlushed, 32);
     setProperty("MtkAwdlAwStartPosted", awStartPosted, 32);
     setProperty("MtkAwdlAwEndPosted", awEndPosted, 32);
     awWindowTimer = IOTimerEventSource::timerEventSource(kIOTimerEventSourceOptionsPriorityKernel,
