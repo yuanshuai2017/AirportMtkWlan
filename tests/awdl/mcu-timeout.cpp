@@ -40,6 +40,8 @@ struct Controller {
 struct mwx_softc {
     struct Wait { int mcu_done; mbuf_t mcu_m; uint32_t mcu_int; } sc_mcu_wait[16]{};
     unsigned sc_mcu_timeouts = 0, sc_awdl_mcu_timeouts = 0;
+    uint16_t sc_offchan_late_mask = 0;
+    uint64_t sc_offchan_late_until[16]{};
     uint8_t sc_awdl_late_seq = 0;
     uint32_t sc_mcu_seq = 0;
     Controller *sc_awdl_controller;
@@ -74,7 +76,13 @@ static uint64_t mwx_now_us() { return now; }
 static uint32_t mwx_read(mwx_softc *, uint32_t) { return 0; }
 static void mwx_write(mwx_softc *, uint32_t, uint32_t) {}
 static void mwx_reset(mwx_softc *) { ++resets; }
-static void tsleep_nsec(void *, int, const char *, int) {}
+static unsigned sleptMs;
+static void tsleep_nsec(void *, int, const char *, uint64_t ns) {
+    // Simulate an early wake during a custom deadline.
+    if (ns > 100000000) ns = 100000000;
+    sleptMs += unsigned(ns / 1000000);
+    now += ns / 1000;
+}
 static void m_freem(mbuf_t) {}
 static void mbuf_freem(mbuf_t) {}
 static void mwx_awdl_rx_deliver(mwx_softc *, mbuf_t, uint8_t) {}
@@ -93,7 +101,7 @@ static int mwx_mcu_send_msg(mwx_softc *sc, uint32_t, void *payload, size_t len, 
 #define KASSERT(x) assert(x)
 #define nitems(x) int(sizeof(x) / sizeof(x[0]))
 #define DEVNAME(sc) "test"
-#define MSEC_TO_NSEC(x) (x)
+#define MSEC_TO_NSEC(x) (uint64_t(x) * 1000000)
 #define MTK_NATIVE_AWDL 1
 #define AIRPORT_WCL 1
 #define __IO80211_TARGET __MAC_26_0
@@ -103,6 +111,7 @@ struct mbuf { std::vector<uint8_t> bytes; };
 static size_t mbuf_len(mbuf *m) { return m->bytes.size(); }
 static size_t mbuf_pkthdr_len(mbuf *m) { return m->bytes.size(); }
 static void task_add(int, int *pending) { ++*pending; }
+int mwx_mcu_wait_resp_int(mwx_softc *, uint32_t, int, uint32_t *, bool, unsigned = 0);
 #include "mcu.inc"
 
 static void testHeTransactions() {
@@ -273,6 +282,8 @@ int main() {
         assert(peer.remove(fw).code == ETIMEDOUT && sent == failAt && ctl.step == "sta-remove");
         assert(ctl.count == 4 && sc.sc_awdl_dev_active && !resets);
         sc.sc_mcu_wait[1] = {};
+        sleptMs = 0;
+        assert(mwx_mcu_wait_resp_int(&sc,1,1,nullptr,false,500) == ETIMEDOUT && sleptMs == 500 && resets == 0);
         assert(mwx_mcu_wait_resp_int(&sc,1,1,nullptr,true) == ETIMEDOUT && resets == 1);
         resets = 0;
     }

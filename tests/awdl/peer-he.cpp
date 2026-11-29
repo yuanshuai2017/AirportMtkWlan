@@ -57,6 +57,25 @@ static void testTune() {
         assert(link.enabled == value && !link.fallbackChannel);
         link.configure(req.he,false); assert(!link.enabled);
     }
+    for (const char *key : {"offchan","offchan_2g"}) {
+        for (bool value : {false,true}) {
+            OSBoolean b(value); OSDictionary d{OSSymbol(key), &b};
+            MtkAwdl::PeerTuneRequest r;
+            assert(parseAwdlTuneDict(&d,r) && r.tunesVisits() && !r.setHe && !r.setFixedBa);
+            assert(!strcmp(key,"offchan") ? (r.setOffchan && r.offchan == value) :
+                (r.setOffchan2g && r.offchan2g == value));
+        }
+    }
+    for (const char *key : {"offchan_dwell_ms","offchan_home_ms"}) {
+        bool dwell = !strcmp(key,"offchan_dwell_ms");
+        for (unsigned ms : {19,20,60,79,80,250,300,301,2000,2001}) {
+            OSNumber n(ms); OSDictionary d{OSSymbol(key), &n};
+            MtkAwdl::PeerTuneRequest r;
+            bool valid = dwell ? ms >= 20 && ms <= 300 : ms >= 80 && ms <= 2000;
+            assert(parseAwdlTuneDict(&d,r) == valid);
+            if (valid) assert((dwell ? r.dwellMs : r.homeMs) == ms);
+        }
+    }
     OSNumber bad(2); OSDictionary dict{OSSymbol("he"), &bad};
     MtkAwdl::PeerTuneRequest req;
     assert(!parseAwdlTuneDict(&dict,req));

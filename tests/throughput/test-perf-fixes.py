@@ -298,7 +298,11 @@ struct ieee80211com {
     uint8_t ic_wcl_scan_ssid_length = 0;
 };
 struct mwx_vif { uint8_t idx = 0, wmm_idx = 0; };
+enum class Phase { Home, Entering, Away, Leaving };
 struct mwx_softc {
+    struct { Phase phase{}; bool enabled{}; uint8_t away{}; unsigned rx{}; uint64_t lastHomeData{}; } sc_offchan;
+    uint8_t sc_awdl_tx_channel = 0, sc_awdl_mac[6]{};
+    bool sc_offchan_bgscan = false;
     ieee80211com sc_ic;
     int sc_ns_state = 0;
     struct { bool active = false; uint64_t lastDataAckUS = 0, lastDataRxUS = 0; } sc_awdl_peer;
@@ -342,6 +346,8 @@ static uint64_t g_fake_ns = 1000000000ULL;
 static inline void clock_get_uptime(uint64_t *t) { *t = g_fake_ns; }
 static inline void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static inline uint64_t mach_absolute_time() { return g_fake_ns; }
+static uint64_t mwx_now_us() { return g_fake_ns / 1000; }
+static void mwx_offchan_cancel(mwx_softc *) {}
 
 static int g_timeout_add_calls = 0;
 static int g_timeout_last_val = 0;
@@ -432,6 +438,7 @@ static void mwx_amsdu_add(mwx_softc *sc, mbuf *m, ieee80211_rxinfo*, mbuf_list*)
 static void mwx_amsdu_flush(mwx_softc *sc, mbuf_list*) { g_amsdu_flush_calls++; sc->sc_amsdu_n = 0; }
 static void mwx_rx_deliver(mwx_softc*, mbuf *m, ieee80211_rxinfo*, mbuf_list*) { g_rx_deliver_calls++; m_freem(m); }
 static void mwx_awdl_rx_data(mwx_softc *, mbuf *m, uint8_t) { m_freem(m); }
+static bool mwx_offchan_split(mwx_softc *, mbuf *, uint8_t) { return false; }
 static bool mwx_awdl_rx_ba_bar(mwx_softc *, mbuf *, uint8_t) { return false; }
 static bool g_awdl_ba_consumed = false;
 static bool mwx_awdl_ba_rx(mwx_softc *, mbuf *, uint8_t) { return g_awdl_ba_consumed; }
@@ -803,6 +810,12 @@ static void test_tx_doorbell_and_oactive_kick() {
 
     g_txq_doorbells.clear();
     g_tx_has_room_val = true;
+    for (auto p : {Phase::Entering, Phase::Away, Phase::Leaving}) {
+        sc.sc_offchan.phase = p;
+        mwx_start(&sc.sc_ic.ic_if);
+        assert(sc.sc_ic.ic_if.if_snd.q.size() == 20 && ns.outputPackets == 0 && g_txq_doorbells.empty());
+    }
+    sc.sc_offchan.phase = Phase::Home;
     mwx_start(&sc.sc_ic.ic_if);
     assert(ns.outputPackets == 20);
     // 20 frames -> 1 doorbell at frame 16, 1 flush doorbell after frame 20 (vs 20 MMIO writes).

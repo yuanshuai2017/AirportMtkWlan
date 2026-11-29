@@ -23,6 +23,7 @@ public:
     IOReturn enableIPv6(AirportItlwm *);
     void observeData(mbuf_t, uint32_t);
     void scheduleDataPump();
+    void radioChanged(AirportItlwm *);
     void publishCompletions(AirportItlwm *);
     bool didTerminate(IOService *, IOOptionBits, bool *) override;
     void stop(IOService *) override;
@@ -125,6 +126,9 @@ private:
     static void announcementTimerFired(OSObject *, IOTimerEventSource *);
     void sendAnnouncement(AirportItlwm *, uint64_t now, bool master);
     void refreshChannel(AirportItlwm *);
+    uint8_t visitSlots[16] = {};
+    bool visiting = false;
+    MtkAwdl::AnnouncementSchedule homeAnnouncements{};
     uint8_t infraChannel = 0;
     uint8_t activeChannel = 0;
     void observePeerTiming(const uint8_t *, size_t, uint32_t, int32_t rssi, uint64_t rxUS);

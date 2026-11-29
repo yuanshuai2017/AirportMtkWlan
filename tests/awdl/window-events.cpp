@@ -18,6 +18,7 @@ static void IOLockLock(void *) { assert(!locks++); }
 static void IOLockUnlock(void *) { assert(locks-- == 1); }
 
 struct OSObject {
+    virtual ~OSObject() = default;
     unsigned references = 1;
     void retain() { ++references; }
     void release() { assert(references > 1); --references; }
@@ -29,6 +30,8 @@ static bool IOLockTryLock(void *) {
     ++locks; return true;
 }
 using IOService = OSObject;
+struct AirportItlwm : IOService { void serviceAwdlSlots(const uint8_t *) {} };
+#define OSDynamicCast(t,o) dynamic_cast<t *>(o)
 using IOOptionBits = unsigned;
 struct IO80211AWDLProtocol : OSObject {
     unsigned terminations = 0;
@@ -56,7 +59,7 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
     bool isInactive() const { return inactive; }
     IOTimerEventSource timer, *awWindowTimer = &timer;
     void postAwEnd();
-    bool windowStopping = false;
+    bool windowStopping = false, visiting = false;
     IOService *endProvider = nullptr;
     IOOptionBits endOptions = 0;
     bool didTerminate(IOService *, IOOptionBits, bool *);

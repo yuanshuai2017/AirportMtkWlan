@@ -156,6 +156,8 @@ constexpr unsigned awdlPeerObservationLimit = 8;
 using UnicastAcks = DataPeerActivity<awdlPeerObservationLimit>;
 
 struct AnnouncementCompletions {
+    bool offchan = false, offchan2g = false;
+    uint16_t dwellMs = 0, homeMs = 0;
     uint32_t sent = 0;
     uint32_t failed = 0;
     uint32_t serviceSent = 0;
@@ -222,6 +224,9 @@ struct AnnouncementCompletions {
 };
 
 struct PeerTuneRequest {
+    bool setOffchan = false, offchan = false, setOffchan2g = false, offchan2g = false;
+    uint16_t dwellMs = 0, homeMs = 0;
+    bool tunesVisits() const { return setOffchan || setOffchan2g || dwellMs || homeMs; }
     bool setHe = false, he = false;
     bool setFixedBa = false;
     bool fixedBa = false;

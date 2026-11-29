@@ -5,6 +5,7 @@ src=Path(sys.argv[1]) if len(sys.argv)>1 else b.parents[1]/'SimpleMtkWlan/hal_mw
 s=src.read_text();f=s[s.index('void\nmwx_mac_tx_free('):s.index('\nint\nmt7921_set_channel(')]
 pre=r'''
 #include <cassert>
+#include <initializer_list>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -16,8 +17,12 @@ struct mbuf {unsigned char* raw;size_t len,off;};
 #define __MAC_26_0 260000
 #include <HAL/MtkAwdlAnnouncement.hpp>
 enum class MwxAwdlTx : uint8_t { None, Sync, Service, VerifiedService, Data, GroupData, BaAction, BaRequest };
-struct mwx_txwi {int mt_busy; MwxAwdlTx mt_awdl; uint32_t mt_awdl_epoch; uint64_t mt_awdl_queue_time; bool mt_awdl_peer, mt_awdl_aggregate; mbuf *mt_mbuf;};
+struct mwx_txwi {int mt_busy; MwxAwdlTx mt_awdl; uint32_t mt_awdl_epoch; uint64_t mt_awdl_queue_time; bool mt_awdl_peer, mt_awdl_aggregate; mbuf *mt_mbuf; bool mt_awdl_away;};
+enum class Phase { Home, Entering };
+void wakeup(void*) {}
 struct mwx_softc {
+ struct { Phase phase; unsigned tx; } sc_offchan;
+ unsigned sc_offchan_pm_index = 0; bool sc_offchan_ack, sc_offchan_pm_done;
  int sc_txq;
  struct { uint8_t fixedMcs; } sc_awdl_he;
  void *sc_awdl_controller;
@@ -57,6 +62,18 @@ int main(int argc,char**argv){
  if(argc>1){ // baseline reproducer: count excludes PAIR, so loop grows past the payload
   auto m=packet(12);auto p=mtod(m,uint32_t*);p[0]=1u<<16;p[2]=MT_TX_FREE_PAIR;mwx_mac_tx_free(&sc,m);return 0;
  }
+ // Only the tracked Null(PM=1) completion can release the visit handshake.
+ for (unsigned status : {0u,1u}) {
+  sc.sc_offchan.phase=Phase::Entering; sc.sc_offchan_pm_index=9; sc.sc_offchan_pm_done=false;
+  for (unsigned id : {8u,9u}) {
+   sc.sc_txwi.mt_data[id].mt_busy=1;
+   auto done=packet(12);auto word=mtod(done,uint32_t*);
+   word[0]=1u<<16;word[2]=(id<<16)|(status<<13);mwx_mac_tx_free(&sc,done);
+   assert(sc.sc_offchan_pm_done==(id==9));
+  }
+  assert(sc.sc_offchan_ack==(status==0));
+ }
+ sc.sc_offchan.phase=Phase::Home;
  for(size_t len=0;len<8;len++)mwx_mac_tx_free(&sc,packet(len));
  for(unsigned pairs=0;pairs<64;pairs++){
   auto m=packet(8+4*(pairs+2));auto p=mtod(m,uint32_t*);p[0]=2u<<16;

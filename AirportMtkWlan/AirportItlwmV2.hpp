@@ -230,7 +230,9 @@ public:
     IOReturn transmitAwdlAnnouncement(const uint8_t *, size_t, MtkAwdl::TxKind, uint8_t, bool doorbell = true);
     void flushAwdlData();
     IOReturn setAwdlMacAddress(const uint8_t *, bool);
-    uint8_t getAwdlChannel(bool &allowed);
+    uint8_t getAwdlChannel(bool &allowed, uint8_t *visitHome = nullptr);
+    void serviceAwdlSlots(const uint8_t *);
+    void awdlChannelChanged();
     bool readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &);
     IOReturn registerAwdlInterface(const ether_addr &);
     MtkAwdl::PeerIdentity awdlTestPeer;

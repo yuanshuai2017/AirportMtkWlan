@@ -61,6 +61,9 @@ nmx_hide_24ghz_twin(struct ieee80211com *ic, const struct ieee80211_node *node)
 #include <HAL/MtkAwdlDiagnostics.hpp>
 #include <HAL/MtkAwdlAnnouncement.hpp>
 #include <HAL/Awdl/AWDLChannels.hpp>
+#include "MtkMwxOffchannel.hpp"
+using MwxOffchannel::Phase;
+void mtkAwdlChannelChanged(IOEthernetController *);
 void mtkAwdlObserveAction(IOEthernetController *, mbuf_t, uint32_t, int32_t);
 void mtkAwdlObserveData(IOEthernetController *, mbuf_t, uint32_t);
 void mtkAwdlTxCompleted(IOEthernetController *);
@@ -455,6 +458,7 @@ struct mwx_txwi {
 	uint32_t			mt_awdl_epoch;
 	bool				mt_awdl_peer;
 	bool				mt_awdl_aggregate;
+	bool				mt_awdl_away;
 	uint64_t			mt_awdl_queue_time;
 #endif
 };
@@ -571,7 +575,15 @@ struct mwx_softc {
 	uint8_t sc_awdl_radio_primary;
 	uint8_t sc_awdl_max_bw;
 	struct task sc_awdl_peer_task;
-	struct task sc_awdl_ba_task;
+	struct task sc_awdl_ba_task, sc_offchan_task;
+	MwxOffchannel::State sc_offchan;
+	bool sc_offchan_initialized, sc_offchan_bgscan, sc_offchan_stop, sc_offchan_restart, sc_offchan_suspend;
+	bool sc_offchan_tag_pm, sc_offchan_ack, sc_offchan_pm_done;
+	unsigned sc_offchan_pm_index;
+	uint32_t sc_offchan_filter_bits, sc_offchan_published_rx, sc_offchan_published_tx;
+	uint64_t sc_offchan_published_us;
+	uint16_t sc_offchan_late_mask;
+	uint64_t sc_offchan_late_until[16];
 	bool sc_awdl_ba_enabled;
 	bool sc_awdl_rx_ba_enabled, sc_awdl_fixed_ba;
 	MwxAwdlPeer::WtblProfile sc_awdl_wtbl_profile;
@@ -976,7 +988,7 @@ int	mwx_mcu_send_msg(struct mwx_softc *, uint32_t, void *, size_t, int *);
 int	mwx_mcu_send_wait(struct mwx_softc *, uint32_t, void *, size_t);
 int	mwx_mcu_send_mbuf_wait(struct mwx_softc *, uint32_t, struct mbuf *);
 void	mwx_mcu_rx_event(struct mwx_softc *, struct mbuf *);
-int	mwx_mcu_wait_resp_int(struct mwx_softc *, uint32_t, int, uint32_t *, bool resetOnTimeout = true);
+int	mwx_mcu_wait_resp_int(struct mwx_softc *, uint32_t, int, uint32_t *, bool resetOnTimeout = true, unsigned timeoutMs = 0);
 int	mwx_mcu_wait_resp_msg(struct mwx_softc *, uint32_t, int,
 	    struct mbuf **);
 
@@ -1027,13 +1039,13 @@ int		mt7921_mcu_hw_scan_cancel(struct mwx_softc *);
 int		mt7921_mcu_set_mac_enable(struct mwx_softc *, int, int);
 int		mt7921_mcu_set_channel_domain(struct mwx_softc *);
 uint8_t		mt7921_mcu_chan_bw(struct ieee80211_channel *channel);
-int		mt7921_mcu_set_chan_info(struct mwx_softc *, int, bool awdl = false);
+int		mt7921_mcu_set_chan_info(struct mwx_softc *, int, bool awdl = false, uint8_t visit = 0, uint8_t bw = 0, uint8_t center = 0);
 void		mt7921_mcu_build_sku(struct mwx_softc *, int, int8_t *);
 int		mt7921_mcu_rate_txpower_band(struct mwx_softc *, int,
 		    const uint8_t *, int, int);
 int		mt7921_mcu_set_rate_txpower(struct mwx_softc *);
 void		mt7921_mac_reset_counters(struct mwx_softc *);
-void		mt7921_mac_set_timing(struct mwx_softc *);
+void		mt7921_mac_set_timing(struct mwx_softc *, uint8_t physical = 0);
 int		mt7921_mcu_uni_add_dev(struct mwx_softc *, struct mwx_vif *,
 		    struct mwx_node *, int);
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
@@ -1045,6 +1057,11 @@ static bool mwx_awdl_retry_pending(struct mwx_softc *sc)
 }
 static uint32_t	mwx_awdl_send_command(struct mwx_softc *, uint32_t, void *, size_t, const char *, bool *rejected = nullptr);
 static void	mwx_awdl_peer_task(void *);
+static void mwx_offchan_task(void *);
+static void mwx_offchan_cancel(struct mwx_softc *);
+static bool mwx_offchan_stop_barrier(struct mwx_softc *);
+static void mwx_offchan_publish(struct mwx_softc *);
+static void mwx_offchan_release_filter(struct mwx_softc *);
 static void mwx_awdl_observe_he(struct mwx_softc *, struct mbuf *, uint8_t);
 static void mwx_awdl_diag_observe_action(struct mwx_softc *, struct mbuf *, uint8_t);
 static void	mwx_awdl_ba_task(void *);
@@ -1206,6 +1223,9 @@ mwx_init(struct ifnet *ifp)
 	struct ieee80211com *ic = &sc->sc_ic;
 	int rv;
 
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	if (sc->sc_offchan_stop) { sc->sc_offchan_restart = true; return 0; }
+#endif
 	if (ic->ic_event_handler)
 		ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_RESET_BEGIN, NULL);
 	rv = mwx_init_hw(ifp);
@@ -1318,6 +1338,20 @@ mwx_init_hw(struct ifnet *ifp)
 	sc->sc_awdl_peer_quarantined = false;
 	sc->sc_awdl_peer = {};
 	sc->sc_awdl_peer_requested_channel = 0;
+	sc->sc_offchan_filter_bits = 0;
+	if (!sc->sc_offchan_initialized) {
+		int enable = 1, twoGHz = 0, dwell = 60, home = 250;
+		PE_parse_boot_argn("amtk_awdl_offchan", &enable, sizeof(enable));
+		PE_parse_boot_argn("amtk_awdl_offchan_2g", &twoGHz, sizeof(twoGHz));
+		PE_parse_boot_argn("amtk_awdl_offchan_dwell_ms", &dwell, sizeof(dwell));
+		PE_parse_boot_argn("amtk_awdl_offchan_home_ms", &home, sizeof(home));
+		auto &v = sc->sc_offchan;
+		v.enabled = enable != 0;
+		v.twoGHz = twoGHz != 0;
+		v.dwellMs = v.clamp(dwell, 20, 300);
+		v.homeMs = v.clamp(home, 80, 2000);
+		sc->sc_offchan_initialized = true;
+	}
 	if (!sc->sc_awdl_tune_gen) {
 		int he = 1;
 		PE_parse_boot_argn("amtk_awdl_he", &he, sizeof(he));
@@ -1439,6 +1473,12 @@ mwx_stop(struct ifnet *ifp)
 	int s = splnet();
 	int was_running = (ifp->if_flags & IFF_RUNNING) != 0;
 
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	if (!mwx_offchan_stop_barrier(sc)) { splx(s); return; }
+	sc->sc_offchan.home = 0;
+	sc->sc_offchan.paused = false;
+	sc->sc_offchan_bgscan = false;
+#endif
 	DPRINTF("%s: stop\n", DEVNAME(sc));
 
 	/*
@@ -1465,6 +1505,7 @@ mwx_stop(struct ifnet *ifp)
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
 		task_del(sc->sc_nswq, &sc->sc_awdl_peer_task);
 		task_del(sc->sc_nswq, &sc->sc_awdl_ba_task);
+		task_del(sc->sc_nswq, &sc->sc_offchan_task);
 #endif
 	}
 	sc->sc_txba_start = sc->sc_txba_stop = 0;
@@ -1617,6 +1658,9 @@ mwx_tx_kick(struct mwx_softc *sc)
 {
 	struct ifnet *ifp = &sc->sc_ic.ic_if;
 
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	if (sc->sc_offchan.phase != Phase::Home) return;
+#endif
 	if (!ifq_is_oactive(&ifp->if_snd))
 		return;
 	if (!mwx_tx_has_room(sc, 32)) {
@@ -1650,6 +1694,9 @@ mwx_start(struct ifnet *ifp)
 	struct ether_header *eh;
 	struct mbuf *m;
 	uint32_t since_doorbell = 0;
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	if (sc->sc_offchan.phase != Phase::Home) return;
+#endif
 
 	if (!(ifp->if_flags & IFF_RUNNING) || ifq_is_oactive(&ifp->if_snd))
 		return;
@@ -1880,6 +1927,9 @@ mwx_scan(struct mwx_softc *sc)
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ifnet *ifp = &ic->ic_if;
 	int rv;
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	mwx_offchan_cancel(sc);
+#endif
 
 	if (sc->sc_flags & MWX_FLAG_BGSCAN) {
 		rv = mt7921_mcu_hw_scan_cancel(sc);
@@ -1947,6 +1997,9 @@ mwx_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 	if (nstate == IEEE80211_S_SCAN || nstate == IEEE80211_S_AUTH)
 		ic->ic_flags |= IEEE80211_F_HTON;
 
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	if (nstate != IEEE80211_S_RUN) mwx_offchan_cancel(sc);
+#endif
 	if (nstate != IEEE80211_S_RUN)
 		mwx_amsdu_purge(sc);
 	sc->sc_ns_state = nstate;
@@ -1968,6 +2021,11 @@ mwx_newstate_task(void *ptr)
 	int rv = 0;
 
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	if (ostate != nstate && nstate == IEEE80211_S_RUN) {
+		sc->sc_offchan.paused = false;
+		sc->sc_offchan.home = 0;
+		sc->sc_offchan.retryAfter = 0;
+	}
 	if (ostate != nstate && (ostate == IEEE80211_S_RUN ||
 	    nstate == IEEE80211_S_AUTH || nstate == IEEE80211_S_RUN))
 		(void)mwx_awdl_peer_shutdown(sc, sc->sc_fw_loaded && !sc->sc_suspended, false);
@@ -2190,6 +2248,9 @@ mwx_bgscan(struct ieee80211com *ic)
 {
 	struct mwx_softc *sc = (struct mwx_softc *)ic->ic_softc;
 	int err;
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	mwx_offchan_cancel(sc);
+#endif
 
 	if (sc->sc_flags & MWX_FLAG_SCANNING)
 		return 0;
@@ -2244,6 +2305,12 @@ mwx_bgscan(struct ieee80211com *ic)
 		}
 	}
 
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	if (sc->sc_offchan.phase != Phase::Home) {
+		sc->sc_offchan_bgscan = true;
+		return 0;
+	}
+#endif
 	err = mt7921_mcu_hw_scan(sc, 1);
 	if (err) {
 		printf("%s: could not initiate scan\n", DEVNAME(sc));
@@ -2592,6 +2659,8 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 	memset(txp, 0, sizeof(*txp));
 	mt7921_mac_write_txwi(sc, m, ni, txp);
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	if (sc->sc_offchan_tag_pm) sc->sc_offchan_pm_index = mt->mt_idx;
+	mt->mt_awdl_away = awdlAnnouncement != MwxAwdlTx::None && sc->sc_offchan.phase == Phase::Away;
 	mt->mt_awdl = awdlAnnouncement;
 	if (awdlAnnouncement == MwxAwdlTx::Data || awdlAnnouncement == MwxAwdlTx::GroupData)
 		++sc->sc_awdl_completions.dataInFlight;
@@ -2608,16 +2677,17 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 		const bool baAction = awdlAnnouncement == MwxAwdlTx::BaAction ||
 		    awdlAnnouncement == MwxAwdlTx::BaRequest;
 		auto &peer = sc->sc_awdl_peer;
-		const bool dedicated = (unicast || baAction) && sc->sc_awdl_dev_active &&
+		const bool onHome = sc->sc_offchan.phase == Phase::Home;
+		const bool dedicated = onHome && (unicast || baAction) && sc->sc_awdl_dev_active &&
 		    peer.matches(header + 4, sc->sc_awdl_tx_channel);
 		const bool qosTidZero = unicast && header[0] == 0x88 && mbuf_pkthdr_len(m) >= 26 &&
 		    header[24] == 0 && header[25] == 0;
 		if (unicast) {
 			txd3 &= ~MT_TXD3_NO_ACK;
 			const MwxAwdlPeer::ChannelWidth width = dedicated ? peer.width : MwxAwdlPeer::ChannelWidth{};
-			const uint32_t rateVal = mwx_awdl_rate_val(sc, sc->sc_awdl_tx_channel >= 36,
+			const uint32_t rateVal = onHome ? mwx_awdl_rate_val(sc, sc->sc_awdl_tx_channel >= 36,
 			    width.code == CMD_CBW_80MHZ && sc->sc_capa.num_streams >= 2,
-			    dedicated ? sc->sc_awdl_he.fixedMcs : 0);
+			    dedicated ? sc->sc_awdl_he.fixedMcs : 0) : (MT_PHY_TYPE_OFDM << MT_TX_RATE_MODE_SHIFT) | 11;
 			const uint32_t mode = (rateVal & MT_TX_RATE_MODE_MASK) >> MT_TX_RATE_MODE_SHIFT;
 			txd3 = MwxAwdlPeer::dataBaFlags(txd3, dedicated, peer.ba, qosTidZero, mode, sc->sc_awdl_fixed_ba);
 			if (MwxAwdlPeer::fixedBaRate(txd3, sc->sc_awdl_fixed_ba)) {
@@ -3065,6 +3135,33 @@ mwx_amsdu_add(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_rxinfo *rxi
 		mwx_amsdu_flush(sc, ml);
 }
 
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+static bool
+mwx_offchan_split(struct mwx_softc *sc, mbuf_t m, uint8_t channel)
+{
+	const uint8_t bssid[] = {0, 0x25, 0, 0xff, 0x94, 0x73};
+	auto *frame = mtod(m, uint8_t *);
+	const size_t n = mbuf_len(m);
+	if (channel != sc->sc_offchan.away || n < 26 || frame[0] != 0x88 ||
+	    (frame[1] & 3) || memcmp(frame + 16, bssid, 6)) return false;
+	++sc->sc_offchan.rx;
+	const size_t hdr = 26 + ((frame[1] & IEEE80211_FC1_ORDER) ? 4 : 0);
+	// fill_rx already removed the RXD pad and trimmed the payload to the subframe length.
+	if (n >= hdr + 14 && !(frame[1] & 0x44) && !memcmp(frame + 10, frame + hdr + 6, 6)) {
+		memcpy(frame + 4, frame + hdr, 6);
+		frame[0] = 0x08;
+		frame[1] &= ~IEEE80211_FC1_ORDER;
+		memmove(frame + hdr + 14 - 24, frame, 24);
+		m_adj(m, hdr + 14 - 24);
+		mwx_awdl_rx_deliver(sc, m, channel);
+	} else {
+		m_freem(m);
+	}
+	return true;
+}
+
+#endif
+
 void
 mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 {
@@ -3095,6 +3192,10 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 	}
 
 	if (rxi.rxi_flags & MWX_RXI_AMSDU_MASK) {	/* RX A-MSDU subframe */
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+		if (sc->sc_offchan.phase == Phase::Away && mwx_offchan_split(sc, m, rxi.rxi_chan))
+			return;
+#endif
 		mwx_amsdu_add(sc, m, &rxi, ml);
 		return;
 	}
@@ -3105,6 +3206,13 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 		if (mtk_awdl_diagnostics_enabled() && mbuf_len(m) >= sizeof(*wh) &&
 		    (wh->i_fc[0] == 0x08 || wh->i_fc[0] == 0x88) &&
 		    !(wh->i_fc[1] & 3) && !memcmp(wh->i_addr3, awdlBssid, sizeof(awdlBssid))) {
+			auto &v = sc->sc_offchan;
+			if (v.phase == Phase::Away && v.away == rxi.rxi_chan) ++v.rx;
+			if (v.enabled && (v.phase == Phase::Home || v.phase == Phase::Entering) &&
+			    rxi.rxi_chan == sc->sc_awdl_tx_channel && IEEE80211_ADDR_EQ(wh->i_addr1, sc->sc_awdl_mac)) {
+				v.lastHomeData = mwx_now_us();
+				if (v.phase == Phase::Entering) mwx_offchan_cancel(sc);
+			}
 			mwx_awdl_rx_data(sc, m, rxi.rxi_chan);
 			return;
 		}
@@ -3132,6 +3240,8 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 					    count, action[6], rxi.rxi_chan, rxi.rxi_rssi);
 				mwx_awdl_diag_observe_action(sc, m, rxi.rxi_chan);
 				mwx_awdl_observe_he(sc, m, rxi.rxi_chan);
+				if (sc->sc_offchan.phase == Phase::Away && sc->sc_offchan.away == rxi.rxi_chan)
+					++sc->sc_offchan.rx;
 				mtkAwdlObserveAction(sc->sc_awdl_controller, m, rxi.rxi_chan, rxi.rxi_rssi);
 			}
 		}
@@ -3925,6 +4035,7 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 	task_set(&sc->sc_edca_task, mwx_edca_task, sc, "mwx_edca");
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
 	task_set(&sc->sc_awdl_peer_task, mwx_awdl_peer_task, sc, "mwx_awdl_peer");
+	task_set(&sc->sc_offchan_task, mwx_offchan_task, sc, "mwx_offchan");
 	task_set(&sc->sc_awdl_ba_task, mwx_awdl_ba_task, sc, "mwx_awdl_ba");
 #endif
 	task_set(&sc->sc_setkey_task, mwx_setkey_task, sc, "mwx_setkey");
@@ -5568,6 +5679,12 @@ mwx_mcu_next_seq(struct mwx_softc *sc)
 	// 最近超时的序号留给迟到的应答，其他命令继续使用剩余序号。
 	do {
 		seq = ++sc->sc_mcu_seq & 0x0f;
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+		if (sc->sc_offchan_late_mask & (1u << seq)) {
+			if (mwx_now_us() < sc->sc_offchan_late_until[seq]) seq = 0;
+			else sc->sc_offchan_late_mask &= ~(1u << seq);
+		}
+#endif
 	} while (!seq || seq == reserved);
 	return seq;
 }
@@ -5838,6 +5955,7 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
 		if (sc->sc_mcu_wait[rxd_seq].mcu_done == -1) {
+			sc->sc_offchan_late_mask &= ~(1u << rxd_seq);
 			if (sc->sc_awdl_late_seq == rxd_seq)
 				sc->sc_awdl_late_seq = 0;
 			break;
@@ -5890,15 +6008,21 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 
 int
 mwx_mcu_wait_resp_int(struct mwx_softc *sc, uint32_t cmd, int seq,
-    uint32_t *val, bool resetOnTimeout)
+    uint32_t *val, bool resetOnTimeout, unsigned timeoutMs)
 {
-	int remaining_ms = 3000;
-
 	KASSERT(seq < nitems(sc->sc_mcu_wait));
-
+	const uint64_t deadline = timeoutMs ? mwx_now_us() + uint64_t(timeoutMs) * 1000 : 0;
+	int remaining_ms = 3000;
 	while (!sc->sc_mcu_wait[seq].mcu_done && remaining_ms > 0) {
-		tsleep_nsec(&sc->sc_mcu_wait[seq], 0, "mwxwait", MSEC_TO_NSEC(10));
-		remaining_ms -= 10;
+		uint64_t ns = MSEC_TO_NSEC(10);
+		if (deadline) {
+			const auto now = mwx_now_us();
+			if (now >= deadline) break;
+			ns = (deadline - now) * 1000;
+		} else {
+			remaining_ms -= 10;
+		}
+		tsleep_nsec(&sc->sc_mcu_wait[seq], 0, "mwxwait", ns);
 	}
 	if (!sc->sc_mcu_wait[seq].mcu_done) {
 		sc->sc_mcu_timeouts++;
@@ -7577,7 +7701,7 @@ mwx_node_chan_width(struct ieee80211_node *ni, uint8_t *bw, uint8_t *center)
 }
 
 int
-mt7921_mcu_set_chan_info(struct mwx_softc *sc, int cmd, bool awdl)
+mt7921_mcu_set_chan_info(struct mwx_softc *sc, int cmd, bool awdl, uint8_t visit, uint8_t bw, uint8_t center)
 {
 	struct ieee80211_channel *channel;
 	struct {
@@ -7654,6 +7778,24 @@ mt7921_mcu_set_chan_info(struct mwx_softc *sc, int cmd, bool awdl)
 #endif
 
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	if (visit) {
+		static_assert(CH_SWITCH_SCAN_BYPASS_DPD == 9, "Connac2 scan switch reason");
+		req.control_ch = visit;
+		req.center_ch = req.ap_center_ch = center;
+		req.bw = req.ap_bw = bw;
+		req.channel_band = visit <= 14 ? 0 : 1;
+		req.switch_reason = cmd == MCU_EXT_CMD_CHANNEL_SWITCH ? CH_SWITCH_SCAN_BYPASS_DPD : CH_SWITCH_NORMAL;
+		int seq;
+		int err = mwx_mcu_send_msg(sc, cmd, &req, sizeof(req), &seq);
+		if (err) return err;
+		err = mwx_mcu_wait_resp_int(sc, cmd, seq, nullptr, false, 500);
+		if (err == ETIMEDOUT) {
+			sc->sc_mcu_wait[seq].mcu_done = -1;
+			sc->sc_offchan_late_until[seq] = mwx_now_us() + 5000000;
+			sc->sc_offchan_late_mask |= 1u << seq;
+		}
+		return err;
+	}
 	if (awdl)
 		return mwx_awdl_send_command(sc, cmd, &req, sizeof(req), "standalone-channel");
 #endif
@@ -7817,7 +7959,7 @@ mt7921_mac_reset_counters(struct mwx_softc *sc)
 }
 
 void
-mt7921_mac_set_timing(struct mwx_softc *sc)
+mt7921_mac_set_timing(struct mwx_softc *sc, uint8_t physical)
 {
 	uint16_t coverage_class = 0;		/* XXX */
 	uint32_t val, reg_offset;
@@ -7830,7 +7972,10 @@ mt7921_mac_set_timing(struct mwx_softc *sc)
 	else
 		chan = sc->sc_ic.ic_ibss_chan;
 
-	int is_2ghz = (chan && IEEE80211_IS_CHAN_2GHZ(chan)) ? 1 : (chan ? 0 : 1);
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	if (!physical && sc->sc_offchan.phase == Phase::Away) physical = sc->sc_offchan.away;
+#endif
+	bool is_2ghz = physical ? physical <= 14 : (!chan || IEEE80211_IS_CHAN_2GHZ(chan));
 	uint32_t sifs = is_2ghz ? 10 : 16;
 	uint32_t slottime = (!is_2ghz || (sc->sc_ic.ic_flags & IEEE80211_F_SHSLOT)) ?
 	    IEEE80211_DUR_DS_SHSLOT : 20;
@@ -8720,6 +8865,10 @@ mt7921_mac_tx_rate_val(struct mwx_softc *sc)
 	    sc->sc_ic.ic_bss->ni_chan != IEEE80211_CHAN_ANYC &&
 	    IEEE80211_IS_CHAN_2GHZ(sc->sc_ic.ic_bss->ni_chan))
 		offset = 0;
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	if (sc->sc_offchan.phase == Phase::Away)
+		offset = sc->sc_offchan.away <= 14 ? 0 : 4;
+#endif
 	/* pick the lowest rate for hidden nodes */
 	if (rateidx < 0)
 		rateidx = 0;
@@ -9079,6 +9228,12 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 		if (mt->mt_busy == 0)
 			continue;
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+		if (sc->sc_offchan.phase == Phase::Entering && msdu == sc->sc_offchan_pm_index) {
+			sc->sc_offchan_ack = !(txval & MT_TX_FREE_STATUS_MASK);
+			sc->sc_offchan_pm_done = true;
+			sc->sc_offchan_pm_index = 0;
+			wakeup(&sc->sc_offchan);
+		}
 		if (mt->mt_awdl == MwxAwdlTx::BaRequest) {
 			auto &counts = sc->sc_awdl_completions;
 			const auto status = (txval & MT_TX_FREE_STATUS_MASK) >> 13;
@@ -9089,6 +9244,7 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 			const auto status = (txval & MT_TX_FREE_STATUS_MASK) >> 13;
 			const bool verified = mt->mt_awdl == MwxAwdlTx::VerifiedService;
 			const bool service = verified || mt->mt_awdl == MwxAwdlTx::Service;
+			if (mt->mt_awdl_away && !status) ++sc->sc_offchan.tx;
 			counts.lastStatus = status;
 			if (mt->mt_awdl == MwxAwdlTx::Data || mt->mt_awdl == MwxAwdlTx::GroupData) {
 				awdlDataReleased = true;
@@ -9113,7 +9269,7 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 					counts.unicastReportedFailed += (status != 0);
 					if (status != 0)
 						counts.unicastLastFailStatus = status;
-					mwx_awdl_rate_feedback(sc, status != 0, mt->mt_awdl_peer &&
+					if (!mt->mt_awdl_away) mwx_awdl_rate_feedback(sc, status != 0, mt->mt_awdl_peer &&
 					    sc->sc_awdl_completions.peerBw == 80 && sc->sc_capa.num_streams >= 2,
 					    mt->mt_awdl_peer && sc->sc_awdl_peer.active ? sc->sc_awdl_he.fixedMcs : 0);
 				}
@@ -9805,6 +9961,9 @@ MtkMwx::detach(IOPCIDevice *device)
     }
     struct ifnet *ifp = &com->sc_ic.ic_if;
     com->sc_detaching = true;
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+    (void)mwx_offchan_stop_barrier(com);
+#endif
     timeout_del(&com->sc_amsdu_to);
     timeout_del(&com->sc_reset_to);
     timeout_del(&com->sc_dma_to);
@@ -11039,6 +11198,9 @@ MtkMwx::suspend()
 	ifp = &sc->sc_ic.ic_if;
 	MWX_DEV_LOG(sc, "suspend flags=0x%x fw_loaded=%d\n", ifp->if_flags,
 	    sc->sc_fw_loaded);
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+	if (!mwx_offchan_stop_barrier(sc)) { sc->sc_offchan_suspend = true; return; }
+#endif
 	if (ifp->if_flags & IFF_RUNNING)
 		mwx_stop(ifp);
 	mwx_write(sc, MT_WFDMA0_HOST_INT_ENA, 0);
@@ -11688,8 +11850,10 @@ mwx_awdl_peer_shutdown(struct mwx_softc *sc, bool firmwareReady, bool disableDev
 			const uint32_t error = ready ? mt7921_mcu_awdl_dev_update(sc, sc->sc_awdl_mac, 0) : EIO;
 			if (error)
 				failure = {FailStep::DevUpdate, error};
-			else
+			else {
 				sc->sc_awdl_dev_active = false;
+				mwx_offchan_release_filter(sc);
+			}
 		}
 		if (failure) {
 			args.error = failure.code == ETIMEDOUT ? ETIMEDOUT : EIO;
@@ -11988,6 +12152,7 @@ static int
 mwx_awdl_ba_send(struct mwx_softc *sc, struct ieee80211_node *node,
     const uint8_t *frame, size_t length)
 {
+	if (sc->sc_offchan.phase != Phase::Home) return EBUSY;
 	mbuf_t packet = nullptr;
 	if (mbuf_getpacket(MBUF_DONTWAIT, &packet) || !packet)
 		return ENOMEM;
@@ -12085,7 +12250,9 @@ mwx_awdl_associated_width(struct mwx_softc *sc, struct ieee80211_node *node, uin
 	return width;
 }
 
-uint8_t MtkMwx::getAwdlChannel(bool &allowed)
+#include "MtkMwxOffchannel.inc"
+
+uint8_t MtkMwx::getAwdlChannel(bool &allowed, uint8_t *visitHome)
 {
 	allowed = false;
 	auto *sc = com;
@@ -12100,6 +12267,12 @@ uint8_t MtkMwx::getAwdlChannel(bool &allowed)
 	    sc->sc_fw_loaded && sc->sc_memh && !sc->sc_detaching && !sc->sc_suspended && !sc->sc_resetting;
 	if (!hwReady)
 		return 0;
+	auto &v = sc->sc_offchan;
+	if (visitHome) *visitHome = v.phase == Phase::Home ? 0 : v.home;
+	if (v.phase != Phase::Home) {
+		allowed = v.phase == Phase::Away;
+		return v.physical();
+	}
 
 	if (ic.ic_state == IEEE80211_S_RUN && (ic.ic_if.if_flags & IFF_RUNNING) &&
 	    ic.ic_if.if_link_state == LINK_STATE_UP && node && node->ni_chan &&
@@ -12177,7 +12350,7 @@ IOReturn MtkMwx::transmitAwdlAnnouncement(const uint8_t *bytes, size_t length, M
 	const bool eligible = kind == MtkAwdl::TxKind::DataBaEligible;
 	const bool data = eligible || kind == MtkAwdl::TxKind::Data;
 	const bool qos = data && bytes[0] == 0x88;
-	if (data) {
+	if (data && sc->sc_offchan.phase == Phase::Home) {
 		mwx_awdl_request_peer(sc, bytes + 4, channel);
 		const bool dedicated = sc->sc_awdl_dev_active && sc->sc_awdl_peer.matches(bytes + 4, channel);
 		if ((qos && !dedicated) || (dedicated && mwx_awdl_ba_hold_data(sc, node, eligible, qos)))
@@ -12203,6 +12376,8 @@ IOReturn MtkMwx::transmitAwdlAnnouncement(const uint8_t *bytes, size_t length, M
 	mbuf_pkthdr_setlen(packet, length);
 	if (mwx_tx(sc, packet, node, doorbell, tags[unsigned(kind)]) != 0)
 		return kIOReturnIOError;
+	if (sc->sc_offchan.enabled && sc->sc_offchan.phase == Phase::Home && data && !(bytes[4] & 1))
+		sc->sc_offchan.lastHomeData = mwx_now_us();
 	if (qos && !ba.hardwareSequence)
 		ba.submitted();
 	return kIOReturnSuccess;
@@ -12240,7 +12415,7 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 	}
 	counts = com->sc_awdl_completions;
 	counts.peerWcid = MwxAwdlPeer::wcid;
-	counts.peerWcidActive = com->sc_awdl_dev_active && com->sc_awdl_peer.active &&
+	counts.peerWcidActive = com->sc_offchan.phase == Phase::Home && com->sc_awdl_dev_active && com->sc_awdl_peer.active &&
 	    com->sc_awdl_peer.channel == com->sc_awdl_tx_channel;
 	counts.peerLastDataAckUS = counts.peerWcidActive ? peer.lastDataAckUS : 0;
 	if (counts.peerWcidActive) {
@@ -12250,6 +12425,10 @@ bool MtkMwx::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &c
 				counts.peerBaRxActiveTidMask |= 1u << tid;
 	}
 	const auto &he = com->sc_awdl_he;
+	counts.offchan = com->sc_offchan.enabled;
+	counts.offchan2g = com->sc_offchan.twoGHz;
+	counts.dwellMs = com->sc_offchan.dwellMs;
+	counts.homeMs = com->sc_offchan.homeMs;
 	counts.heEnabled = he.enabled;
 	counts.bssHeReady = he.ready && peer.bssMayExist && com->sc_awdl_dev_active;
 	counts.peerHeSeen = he.seen(peer.mac, peer.channel);
@@ -12283,6 +12462,12 @@ IOReturn MtkMwx::setAwdlMacAddress(const uint8_t *mac, bool enable)
 		return kIOReturnNotReady;
 	if (enable && !MwxAwdlPeer::validPeerMac(mac))
 		return kIOReturnBadArgument;
+	if (sc->sc_offchan.phase != Phase::Home) {
+		sc->sc_awdl_want_dev = enable;
+		if (enable && !memcmp(sc->sc_awdl_mac, mac, ETHER_ADDR_LEN)) return kIOReturnSuccess;
+		mwx_offchan_cancel(sc);
+		return kIOReturnBusy;
+	}
 	sc->sc_awdl_want_dev = enable;
 	if (!mwx_awdl_peer_radio_ready(sc) || sc->sc_detaching || sc->sc_resetting)
 		return kIOReturnNotReady;
@@ -12357,6 +12542,24 @@ IOReturn MtkMwx::tuneAwdlPeer(const MtkAwdl::PeerTuneRequest &req)
 	    req.setMatchingSco || req.setTwoStage || req.setBssConnected ||
 	    req.setApRole || req.setRaFixed;
 
+	auto &v = sc->sc_offchan;
+	if (v.phase != Phase::Home && (hasConfigChange || req.setHe || req.setWtblPatch)) {
+		mwx_offchan_cancel(sc);
+		return kIOReturnBusy;
+	}
+	if (req.tunesVisits()) {
+		if (req.setOffchan) {
+			v.enabled = req.offchan;
+			if (v.enabled) { v.paused = false; v.retryAfter = 0; v.homeSince = mwx_now_us(); }
+			else if (v.phase == Phase::Home) mwx_offchan_release_filter(sc);
+		}
+		if (req.setOffchan2g) v.twoGHz = req.offchan2g;
+		if (req.dwellMs) v.dwellMs = req.dwellMs;
+		if (req.homeMs) v.homeMs = req.homeMs;
+		mwx_offchan_cancel(sc);
+		mwx_offchan_publish(sc);
+		if (!hasConfigChange && !req.setHe && !req.setWtblPatch) return kIOReturnSuccess;
+	}
 	if (!hasConfigChange && !req.setWtblPatch && req.dumpWtbl) {
 		if (req.resetStats)
 			mwx_awdl_reset_tune_stats(sc);

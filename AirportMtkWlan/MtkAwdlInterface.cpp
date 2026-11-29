@@ -363,8 +363,13 @@ IOReturn MtkAWDLInterface::setAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE(
 {
     return configure(__func__, [&] {
         const IOReturn result = configuration.setSequence(data);
-        if (result == kIOReturnSuccess)
+        if (result == kIOReturnSuccess) {
+            for (unsigned s = 0; s < sizeof(visitSlots); ++s) {
+                const auto ch = data->length ? data->seqs[s % data->length].channel : 0;
+                visitSlots[s] = ch <= 165 ? uint8_t(ch) : 0;
+            }
             setProperty("MtkAwdlSequenceLength", data->length, 32);
+        }
         return result;
     });
 }
@@ -853,6 +858,8 @@ void MtkAWDLInterface::observePeerTiming(const uint8_t *frame, size_t length, ui
         return;
     bool hasSchedule = false;
     const auto &entry = recordPeer(frame, length, channel, rssi, now, hasSchedule);
+    // Keep discovery observations from the visit independent of home-channel calibration.
+    if (visiting) return;
     if (!memcmp(timingPeer, zero, sizeof(timingPeer))) {
         if (autoTimingAllowed() && activeChannel && channel == activeChannel && hasSchedule)
             bindTimingPeer(source, now);
@@ -937,7 +944,7 @@ void MtkAWDLInterface::noteSchedule(const ItlAWDL::PeerSyncInfo &sync, uint64_t 
 
 MtkAWDLInterface::WindowState MtkAWDLInterface::windowState(uint64_t now) const
 {
-    if (!peerSchedule.valid)
+    if (visiting || !peerSchedule.valid)
         return WindowState::NoSchedule;
     if (!peerSchedule.fresh(now))
         return WindowState::Stale;
@@ -969,10 +976,29 @@ void MtkAWDLInterface::publishWindowState(uint64_t now)
         scheduleEpochs, phaseReanchors);
 }
 
+void MtkAWDLInterface::radioChanged(AirportItlwm *controller)
+{
+    refreshChannel(controller);
+    if (announcementTimer) announcementTimer->setTimeoutUS(1);
+}
+
 void MtkAWDLInterface::refreshChannel(AirportItlwm *controller)
 {
     bool allowed = false;
-    const uint8_t channel = controller->getAwdlChannel(allowed);
+    uint8_t home = 0;
+    const uint8_t channel = controller->getAwdlChannel(allowed, &home);
+    if (home || (visiting && channel == infraChannel && allowed)) {
+        if (home && !visiting) homeAnnouncements = announcements;
+        if (!home) announcements = homeAnnouncements;
+        visiting = home != 0;
+        if (activeChannel != channel) {
+            activeChannel = channel;
+            setProperty("MtkAwdlActiveChannel", channel, 32);
+            if (visiting && channel) announcements = {};
+        }
+        return;
+    }
+    visiting = false;
     if (infraChannel != channel) {
         infraChannel = channel;
         setProperty("MtkAwdlInfraChannel", channel, 32);
@@ -1043,6 +1069,8 @@ bool MtkAWDLInterface::didTerminate(IOService *provider, IOOptionBits options, b
             auto *self = static_cast<MtkAWDLInterface *>(owner);
             auto &r = *static_cast<Request *>(arg);
             self->windowStopping = true;
+            if (auto *controller = OSDynamicCast(AirportItlwm, r.provider))
+                controller->serviceAwdlSlots(nullptr);
             if (self->endProvider == r.provider) {
                 *r.defer = true;
                 return kIOReturnSuccess;
@@ -1101,12 +1129,17 @@ void MtkAWDLInterface::dispatchAwWindow(OSObject *owner, IOTimerEventSource *sou
     self->configuration.electionParams.read(&election);
     const auto generation = self->syncDisableGeneration;
     IOLockUnlock(self->configurationLock);
-    const bool ready = enabled.enabled && self->activeChannel && self->hardwareMacActive;
+    const bool ready = enabled.enabled && self->hardwareMacActive &&
+        (self->activeChannel || self->visiting);
     if (self->openAwEndUS && (!ready || now >= self->openAwEndUS ||
                               generation != self->observedDisableGeneration))
         self->postAwEnd();
     self->observedDisableGeneration = generation;
     if (!ready || self->windowStopping || !self->nativeStarted || self->isInactive()) return;
+    if (!self->activeChannel) {
+        source->setTimeoutUS(2000);
+        return;
+    }
     if (self->awStartPosted && start == self->lastAwStartUS) return;
     if (self->awStartPosted && now - self->lastAwPostUS < minimumInterval) {
         source->setTimeoutUS(unsigned(self->lastAwPostUS + minimumInterval - now));
@@ -1234,7 +1267,7 @@ void MtkAWDLInterface::sendAnnouncement(AirportItlwm *controller, uint64_t nowUS
             continue;
         if (!latestSync || entry.lastScheduleUS > latestSync->lastScheduleUS)
             latestSync = &entry;
-        if (entry.channel == activeChannel && entry.lastScheduleUS == peerSchedule.heardUS) {
+        if (!visiting && entry.channel == activeChannel && entry.lastScheduleUS == peerSchedule.heardUS) {
             timing.clock = &peerSchedule;
             timing.sync = &entry.sync;
         }
@@ -1448,6 +1481,7 @@ void MtkAWDLInterface::syncHardwareMac(AirportItlwm *controller)
 {
     if (!controller || !nativeStarted || !workLoop || !workLoop->inGate())
         return;
+    if (visiting) return;
     if (!activeChannel || !ipv6Enabled) {
         if (hardwareMacActive && controller->setAwdlMacAddress(nullptr, false) == kIOReturnSuccess) {
             hardwareMacActive = false;
@@ -1479,8 +1513,11 @@ void MtkAWDLInterface::syncIPv6State(AirportItlwm *controller)
     apple80211_awdl_sync_enabled request = {};
     IOLockLock(configurationLock);
     configuration.readSyncEnabled(&request);
+    uint8_t slots[sizeof(visitSlots)];
+    memcpy(slots, visitSlots, sizeof(slots));
     IOLockUnlock(configurationLock);
-    const bool want = dataLinkGrace.shouldRun(activeChannel != 0, request.enabled != 0,
+    controller->serviceAwdlSlots(request.enabled && !windowStopping ? slots : nullptr);
+    const bool want = dataLinkGrace.shouldRun(activeChannel != 0 || visiting, request.enabled != 0,
                                              ipv6Enabled, clockUS());
     if (want && !ipv6Enabled) {
         if (!dataFrames)
@@ -1740,7 +1777,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
     const uint64_t resumeLateUS = fast80Ba ? 1500ULL : kDataResumeLateUS;
 
     constexpr uint8_t zero[6] = {};
-    const bool timingActive = windowEvidence.reliable() && peerSchedule.timingUsable(now, false);
+    const bool timingActive = !visiting && windowEvidence.reliable() && peerSchedule.timingUsable(now, false);
     const uint64_t earlyUS = baseEarlyUS + uint64_t(inFlight + 1) * estPktUS;
     // Pause TX whenever reliable peer timing shows the peer is off our channel or
     // the hardware TX FIFO would not drain before the peer leaves.

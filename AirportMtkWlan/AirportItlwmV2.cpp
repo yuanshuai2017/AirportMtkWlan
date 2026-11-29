@@ -68,7 +68,7 @@ static inline void formatU32Words(char *buf, size_t cap, const uint32_t *words, 
 
 static bool parseAwdlTuneDict(OSDictionary *tuneDict, MtkAwdl::PeerTuneRequest &req)
 {
-    if (!tuneDict || tuneDict->getCount() == 0 || tuneDict->getCount() > 16)
+    if (!tuneDict || tuneDict->getCount() == 0 || tuneDict->getCount() > 20)
         return false;
     OSCollectionIterator *iter = OSCollectionIterator::withCollection(tuneDict);
     if (!iter)
@@ -87,6 +87,18 @@ static bool parseAwdlTuneDict(OSDictionary *tuneDict, MtkAwdl::PeerTuneRequest &
         if (strcmp(key, "fixed_ba") == 0) {
             ok = readAwdlTuneBool(val, req.fixedBa);
             req.setFixedBa = true;
+        } else if (strcmp(key, "offchan") == 0) {
+            ok = readAwdlTuneBool(val, req.offchan);
+            req.setOffchan = true;
+        } else if (strcmp(key, "offchan_2g") == 0) {
+            ok = readAwdlTuneBool(val, req.offchan2g);
+            req.setOffchan2g = true;
+        } else if (strcmp(key, "offchan_dwell_ms") == 0 || strcmp(key, "offchan_home_ms") == 0) {
+            const bool dwell = strcmp(key, "offchan_dwell_ms") == 0;
+            auto *n = OSDynamicCast(OSNumber, val);
+            const auto ms = n ? n->unsigned64BitValue() : 0;
+            ok = dwell ? ms >= 20 && ms <= 300 : ms >= 80 && ms <= 2000;
+            if (ok) (dwell ? req.dwellMs : req.homeMs) = uint16_t(ms);
         } else if (strcmp(key, "he") == 0) {
             ok = readAwdlTuneBool(val, req.he);
             req.setHe = true;
@@ -173,7 +185,7 @@ static bool parseAwdlTuneDict(OSDictionary *tuneDict, MtkAwdl::PeerTuneRequest &
     const bool hasConfigChange = req.setFixedBa || req.setMaxBw || req.setCapMask ||
         req.setMatchingSco || req.setTwoStage || req.setBssConnected ||
         req.setApRole || req.setRaFixed;
-    if (req.setWtblPatch && hasConfigChange)
+    if (req.setWtblPatch && (hasConfigChange || req.setHe || req.tunesVisits()))
         return false;
     if (!hasConfigChange && (req.dumpWtbl || req.setWtblPatch) && !setResetStats)
         req.resetStats = false;
@@ -216,14 +228,15 @@ IOReturn AirportItlwm::setProperties(OSObject *properties)
                 return result;
             MtkAwdl::AnnouncementCompletions counts;
             if (self->fHalService->readAwdlAnnouncementCompletions(counts)) {
-                char summary[224];
+                char summary[320];
                 snprintf(summary, sizeof(summary),
-                    "gen=%u fixed_ba=%u max_bw=%u bw=%u cap_mask=0x%02x sco=%u two_stage=%u bss_conn=%u ap_role=%u ra_fixed=%u he=%u",
+                    "gen=%u fixed_ba=%u max_bw=%u bw=%u cap_mask=0x%02x sco=%u two_stage=%u bss_conn=%u ap_role=%u ra_fixed=%u he=%u offchan=%u offchan_2g=%u offchan_dwell_ms=%u offchan_home_ms=%u",
                     counts.peerTuneGen, unsigned(counts.peerFixedBa), unsigned(counts.peerMaxBw),
                     unsigned(counts.peerBw), unsigned(counts.peerCapMask),
                     unsigned(counts.peerMatchingSco), unsigned(counts.peerTwoStage),
                     unsigned(counts.peerBssConnected), unsigned(counts.peerApRole),
-                    unsigned(counts.peerRaFixed), unsigned(counts.heEnabled));
+                    unsigned(counts.peerRaFixed), unsigned(counts.heEnabled),
+                    unsigned(counts.offchan), unsigned(counts.offchan2g), counts.dwellMs, counts.homeMs);
                 self->setProperty("MtkAwdlTuneApplied", summary);
             }
             MtkAwdl::WtblDiag diag;
@@ -2279,10 +2292,10 @@ IOReturn AirportItlwm::setAwdlMacAddress(const uint8_t *mac, bool enable)
     return fHalService->setAwdlMacAddress(mac, enable);
 }
 
-uint8_t AirportItlwm::getAwdlChannel(bool &allowed)
+uint8_t AirportItlwm::getAwdlChannel(bool &allowed, uint8_t *visitHome)
 {
     allowed = false;
-    return fHalService ? fHalService->getAwdlChannel(allowed) : 0;
+    return fHalService ? fHalService->getAwdlChannel(allowed, visitHome) : 0;
 }
 
 bool AirportItlwm::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &counts)
@@ -2313,6 +2326,25 @@ void AirportItlwm::observeAwdlData(mbuf_t packet, uint32_t channel)
         return;
     if (mtk_awdl_diagnostics_enabled() && fAwdlIf && !fAwdlIf->isInactive())
         static_cast<MtkAWDLInterface *>(fAwdlIf)->observeData(packet, channel);
+    IOLockUnlock(awdlRegistrationLock);
+}
+
+void AirportItlwm::serviceAwdlSlots(const uint8_t *slots)
+{
+    if (fHalService) fHalService->serviceAwdlSlots(slots);
+}
+
+void mtkAwdlChannelChanged(IOEthernetController *owner)
+{
+    if (auto *controller = OSDynamicCast(AirportItlwm, owner))
+        controller->awdlChannelChanged();
+}
+
+void AirportItlwm::awdlChannelChanged()
+{
+    if (!awdlRegistrationLock || !IOLockTryLock(awdlRegistrationLock)) return;
+    if (fAwdlIf && !fAwdlIf->isInactive())
+        static_cast<MtkAWDLInterface *>(fAwdlIf)->radioChanged(this);
     IOLockUnlock(awdlRegistrationLock);
 }
 
