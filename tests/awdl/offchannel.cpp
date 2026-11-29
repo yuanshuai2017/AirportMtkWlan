@@ -269,6 +269,11 @@ static void adaptivePacing() {
     assert(v.plan(now).channel == 44);
     v.urgentChannel = 149; v.urgentUntil = now + 1;
     assert(v.plan(now).channel == 149 && v.plan(now + 1).channel == 44);
+    v.dwellTuned = v.homeTuned = false;
+    v.discoveryBoost = true; v.lastSweepBoosted = true;
+    // Urgent held unicast traffic uses a 100 ms home gap instead of the 420 ms discovery sweep gap.
+    assert(v.plan(now).homeMs == 100 && v.plan(now + 1).homeMs == 420);
+    v.dwellTuned = v.homeTuned = true;
     v.phase = Phase::Away; v.away = 149; v.awaySince = now;
     v.latestReturn = now + v.maxVisitUS - v.returnMarginUS;
     v.applyPlan(p);
@@ -379,6 +384,54 @@ static void activePeerRuns() {
     assert(!v.plan(heard+3000000).aligned && v.plan(heard+3000000).channel == 149);
     peers[1].lastScheduleUS += 1000000;
     assert(!select(heard+3000000).mask); // Sync alone cannot renew a data lock.
+    // Active traffic on away channel extends across unspecified (0) slots but yields at explicit other-channel slots.
+    MwxOffchannel::State ext{};
+    ext.enabled = ext.syncEnabled = true; ext.home = 157;
+    ext.phase = Phase::Away; ext.away = 149;
+    // Schedule: slot 0 = 149, slots 1..2 = 0 (extension-allowed), slot 3 = 6 (explicit away).
+    peers[0].sync.awCounter = 0; peers[0].sync.downCounterTU = 64;
+    memset(peers[0].sync.channels, 0, sizeof(peers[0].sync.channels));
+    peers[0].sync.channels[0] = 149; peers[0].sync.channels[3] = 6;
+    peers[0].lastScheduleUS = heard; peers[0].lastDataRxUS = heard;
+    peers[1].lastScheduleUS = 0;
+    ext.peer = MtkAwdl::activeVisitPeer(peers, 157, false, {}, {}, heard);
+    assert(ext.peer.mask == 0x0001 && ext.peer.awayMask == 0x0008);
+    // In slot 1 (0/extension) with no fresh data -> plan returns empty (don't linger when idle).
+    const uint64_t slot1 = heard + period + 5000;
+    assert(!ext.plan(slot1).channel);
+    // With fresh away data (< 200 ms) -> stays on 149 across slots 1 and 2, stopping at slot 3 (ch 6).
+    ext.lastAwayData = slot1 - 10000;
+    const auto extPlan = ext.plan(slot1);
+    assert(extPlan.channel == 149 && extPlan.aligned && extPlan.end == heard + 3 * period);
+    // At slot 3 (explicit ch 6 in awayMask) -> yields even with fresh away data.
+    assert(!ext.plan(heard + 3 * period).channel);
+    // Away-channel announcement peer selection picks winning election master on away channel, ignoring home & self-loops.
+    struct AnnObs {
+        uint32_t frames, channel;
+        uint8_t address[6];
+        uint64_t lastScheduleUS, lastDataRxUS;
+        struct {
+            uint8_t master[6], peer[6];
+            uint32_t metric, counter, hops;
+            uint64_t heardUS;
+            uint8_t tree[11][6];
+            unsigned treeSize;
+        } election;
+    } ann[3]{};
+    const uint8_t local[6] = {2, 9, 9, 9, 9, 9};
+    // Peer 0: home channel (157) with huge metric -> must be ignored when visiting 149.
+    ann[0].frames = 10; ann[0].channel = 157; ann[0].address[5] = 1; ann[0].lastScheduleUS = heard;
+    ann[0].election.master[5] = 1; ann[0].election.peer[5] = 1; ann[0].election.metric = 999; ann[0].election.heardUS = heard;
+    // Peer 1: ch 149, metric 200, hops 1.
+    ann[1].frames = 10; ann[1].channel = 149; ann[1].address[5] = 2; ann[1].lastScheduleUS = heard;
+    ann[1].election.master[5] = 2; ann[1].election.peer[5] = 2; ann[1].election.metric = 200; ann[1].election.counter = 1; ann[1].election.hops = 1; ann[1].election.heardUS = heard;
+    // Peer 2: ch 149, metric 300, hops 0 -> winner.
+    ann[2].frames = 10; ann[2].channel = 149; ann[2].address[5] = 3; ann[2].lastScheduleUS = heard;
+    ann[2].election.master[5] = 3; ann[2].election.peer[5] = 3; ann[2].election.metric = 300; ann[2].election.counter = 1; ann[2].election.hops = 0; ann[2].election.heardUS = heard;
+    assert(MtkAwdl::selectVisitAnnouncementPeer(ann, 149, local, {}, {}, heard + 1000, 2000000) == &ann[2]);
+    // Self-loop on peer 2's tree -> falls back to peer 1.
+    ann[2].election.treeSize = 1; memcpy(ann[2].election.tree[0], local, 6);
+    assert(MtkAwdl::selectVisitAnnouncementPeer(ann, 149, local, {}, {}, heard + 1000, 2000000) == &ann[1]);
     sim = {};
 }
 

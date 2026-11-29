@@ -75,7 +75,7 @@ struct State {
     void noteAwayData(uint8_t ch, uint64_t now) {
         lastAwayChannel = ch;
         lastAwayData = now;
-        if (phase == Phase::Away && !activeVisit && ch == away && !cancelled) {
+        if (phase == Phase::Away && ch == away && !cancelled) {
             const auto request = plan(now);
             if (request.channel == ch && request.active && request.end > visitEnd)
                 applyPlan(request);
@@ -86,7 +86,14 @@ struct State {
     }
     Visit plan(uint64_t now) const {
         if (peerAligned(now)) {
-            const auto run = peer.nextRun(now, phase == Phase::Away ? 0 : MtkAwdl::visitLeadUS);
+            const bool stayActive = phase == Phase::Away && away == peer.channel &&
+                lastAwayData && now >= lastAwayData && now - lastAwayData < 200000;
+            auto run = peer.nextRun(now, phase == Phase::Away ? 0 : MtkAwdl::visitLeadUS);
+            if (stayActive) {
+                const auto extended = peer.extendRun(now);
+                if (extended.endUS && (!run.endUS || run.enterUS > now || extended.endUS > run.endUS))
+                    run = extended;
+            }
             if (!run.endUS || run.enterUS > now) return {};
             return {peer.channel, run.endUS, dwellTuned ? dwellMs : uint16_t(maxVisitUS / 1000),
                     clamp(homeTuned ? homeMs : 100, 100, 2000), true, true};
@@ -123,7 +130,7 @@ struct State {
         // Including two 9 ms moves, the boosted cadence covers the 3+2-slot
         // discovery sequence in two visits while leaving about 60% for home.
         const uint16_t dwell = boost && !dwellTuned ? 270 : dwellMs;
-        const uint16_t gap = boost && !homeTuned ? (lastSweepBoosted ? 420 : 100) : homeMs;
+        const uint16_t gap = boost && !homeTuned ? (lastSweepBoosted && !urgent && !data ? 420 : 100) : homeMs;
         return {target, UINT64_MAX, dwell, gap, boost, false};
     }
     bool due(uint64_t now, Visit &visit) const {

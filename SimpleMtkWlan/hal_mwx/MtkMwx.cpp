@@ -9319,6 +9319,8 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 							memcpy(counts.awayAck.address, destination, 6);
 							counts.awayAck.channel = mt->mt_awdl_away;
 							counts.awayAck.timeUS = now;
+						} else if (sc->sc_offchan.enabled && sc->sc_offchan.phase == Phase::Home) {
+							sc->sc_offchan.lastHomeData = now;
 						}
 						if (mt->mt_awdl_peer && sc->sc_awdl_peer.active &&
 						    !memcmp(destination, sc->sc_awdl_peer.mac, 6))
@@ -12470,8 +12472,6 @@ IOReturn MtkMwx::transmitAwdlAnnouncement(const uint8_t *bytes, size_t length, M
 	mbuf_pkthdr_setlen(packet, length);
 	if (mwx_tx(sc, packet, node, doorbell, tags[unsigned(kind)]) != 0)
 		return kIOReturnIOError;
-	if (sc->sc_offchan.enabled && sc->sc_offchan.phase == Phase::Home && data && !(bytes[4] & 1))
-		sc->sc_offchan.lastHomeData = mwx_now_us();
 	if (qos && !ba.hardwareSequence)
 		ba.submitted();
 	return kIOReturnSuccess;

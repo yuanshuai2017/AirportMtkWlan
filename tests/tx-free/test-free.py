@@ -207,6 +207,12 @@ int main(int argc,char**argv){
  assert(!counts.awayAck.timeUS);
  ack(sc,other,10,149);
  assert(counts.awayAck.timeUS == 1000 && counts.awayAck.matches(other,149) && !counts.awayAck.matches(other,6));
+ // Home-channel lastHomeData is only updated on ACKed home TX, never on failed home TX.
+ sc.sc_offchan.enabled = true; sc.sc_offchan.phase = Phase::Home; sc.sc_offchan.lastHomeData = 0;
+ ack(sc,other,10,0,1);
+ assert(!sc.sc_offchan.lastHomeData);
+ ack(sc,other,10,0,0);
+ assert(sc.sc_offchan.lastHomeData == 1000);
  puts("PASS: AWDL completion attribution & rate feedback, short headers,64 valid mixed PAIR/MSDU events,63 truncated PAIR lists; extracted firmware TX-free parser ASan/UBSan.");
 }
 '''

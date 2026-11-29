@@ -22,6 +22,7 @@ void nativeAwdlDestructor() __asm__("__ZN19IO80211AWDLProtocolD1Ev");
 void nativeWakeFlags() __asm__("__ZN25IOSkywalkNetworkInterface21getSupportedWakeFlagsEPj");
 void nativeInterfaceCCA() __asm__("__ZN23IO80211SkywalkInterface15setInterfaceCCAE18apple80211_channeli");
 void nativeStatsDump() __asm__("__ZN23IO80211SkywalkInterface9statsDumpEv");
+IOReturn nativeUpdateInterfaceDataStats(IO80211SkywalkInterface *, void *) __asm__("__ZN23IO80211SkywalkInterface24updateInterfaceDataStatsEP36apple80211_data_path_interface_stats");
 void nativeSyncDPSStats() __asm__("__ZN23IO80211SkywalkInterface12syncDPSStatsEP26apple82011_postMessage_dps");
 void nativeVirtualReserved15() __asm__("__ZN23IO80211VirtualInterface34_RESERVEDIO80211VirtualInterface15Ev");
 void nativePureVirtual() __asm__("___cxa_pure_virtual");
@@ -32,7 +33,7 @@ bool mtkAwdlTahoeAbiMatches()
     int no_awdl = 0;
     if (PE_parse_boot_argn("-mtknoawdl", &no_awdl, sizeof(no_awdl)))
         return false;
-    // Verify all 9 IO80211AWDLProtocol vtable slots against live kernel symbols across Tahoe builds.
+    // Verify IO80211AWDLProtocol vtable slots against live kernel symbols across Tahoe builds.
     char build[32] = {};
     size_t length = sizeof(build) - 1;
     (void)sysctlbyname("kern.osversion", build, &length, nullptr, 0);
@@ -43,6 +44,7 @@ bool mtkAwdlTahoeAbiMatches()
         slots[300] == reinterpret_cast<uintptr_t>(&nativeWakeFlags) &&
         slots[380] == reinterpret_cast<uintptr_t>(&nativeInterfaceCCA) &&
         slots[420] == reinterpret_cast<uintptr_t>(&nativeStatsDump) &&
+        slots[453] == reinterpret_cast<uintptr_t>(&nativeUpdateInterfaceDataStats) &&
         slots[460] == reinterpret_cast<uintptr_t>(&nativeSyncDPSStats) &&
         slots[504] == reinterpret_cast<uintptr_t>(&nativeVirtualReserved15) &&
         slots[505] == pure && slots[567] == pure && !slots[568];
@@ -342,6 +344,7 @@ IOReturn MtkAWDLInterface::setAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *da
                 ++syncDisableGeneration;
                 masterIndicationLength = 0;
                 masterIndicationHasAirDropPtr = false;
+                masterIndicationHasAirDrop = false;
                 setProperty("MtkAwdlMIAirDropPTR", UInt64(0), 32);
                 setProperty("MtkAwdlMIServiceRecordStatus", "sync disabled");
                 setProperty("MtkAwdlMIServicesCurrent", UInt64(0), 32);
@@ -362,17 +365,28 @@ IOReturn MtkAWDLInterface::getAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE(
 IOReturn MtkAWDLInterface::setAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE(
     apple80211_awdl_sync_channel_sequence *data)
 {
-    return configure(__func__, [&] {
-        const IOReturn result = configuration.setSequence(data);
-        if (result == kIOReturnSuccess) {
+    bool wakePlan = false;
+    const IOReturn result = configure(__func__, [&] {
+        const bool wasBoost = MtkAwdl::discoveryBoostActive(
+            visitSlots, infraChannel, lastCompletions.offchan2g,
+            masterIndicationHasAirDropPtr, masterIndicationHasAirDrop);
+        const IOReturn rv = configuration.setSequence(data);
+        if (rv == kIOReturnSuccess) {
             for (unsigned s = 0; s < sizeof(visitSlots); ++s) {
                 const auto ch = data->length ? data->seqs[s % data->length].channel : 0;
                 visitSlots[s] = ch <= 165 ? uint8_t(ch) : 0;
             }
+            const bool nowBoost = MtkAwdl::discoveryBoostActive(
+                visitSlots, infraChannel, lastCompletions.offchan2g,
+                masterIndicationHasAirDropPtr, masterIndicationHasAirDrop);
+            wakePlan = !wasBoost && nowBoost;
             setProperty("MtkAwdlSequenceLength", data->length, 32);
         }
-        return result;
+        return rv;
     });
+    if (wakePlan && announcementTimer && workLoop && workLoop->inGate())
+        announcementTimer->setTimeoutUS(1);
+    return result;
 }
 
 IOReturn MtkAWDLInterface::setAWDL_SYNC_FRAME_TEMPLATE(apple80211_awdl_sync_frame_template *data)
@@ -414,7 +428,8 @@ IOReturn MtkAWDLInterface::setAWDL_OOB_AUTO_REQUEST(apple80211_awdl_oob_request 
 {
     // Registration is already restricted to the audited 25G342 Tahoe ABI.
     // The callback runs synchronously under the controller's command gate.
-    return configure(__func__, [&] {
+    bool wakePlan = false;
+    const IOReturn result = configure(__func__, [&] {
         setProperty("MtkAwdlMIRequests", ++masterIndicationRequests, 32);
         auto reject = [this](const char *reason, IOReturn code) {
             setProperty("MtkAwdlMILastRejection", reason);
@@ -454,9 +469,12 @@ IOReturn MtkAWDLInterface::setAWDL_OOB_AUTO_REQUEST(apple80211_awdl_oob_request 
 
         const bool changed = length != masterIndicationLength ||
             memcmp(masterIndication, masterIndicationSnapshot, length) != 0;
+        const bool wasAirDrop = masterIndicationHasAirDropPtr || masterIndicationHasAirDrop;
         memcpy(masterIndication, masterIndicationSnapshot, length);
         masterIndicationLength = length;
         masterIndicationHasAirDropPtr = services.airDropPtrs != 0;
+        masterIndicationHasAirDrop = services.airDrop;
+        wakePlan = !wasAirDrop && (masterIndicationHasAirDropPtr || masterIndicationHasAirDrop);
         if (changed) {
             setProperty("MtkAwdlMIAirDropPTR", services.airDropPtrs, 32);
             setProperty("MtkAwdlMIAirDropOtherTypes", services.airDropOtherTypes, 32);
@@ -508,6 +526,9 @@ IOReturn MtkAWDLInterface::setAWDL_OOB_AUTO_REQUEST(apple80211_awdl_oob_request 
         }
         return kIOReturnSuccess;
     });
+    if (wakePlan && announcementTimer && workLoop && workLoop->inGate())
+        announcementTimer->setTimeoutUS(1);
+    return result;
 }
 
 IOReturn MtkAWDLInterface::setMacAddress(ether_addr &address)
@@ -603,7 +624,10 @@ void MtkAWDLInterface::serviceNativeKeepalives(AirportItlwm *controller, uint64_
         return;
 
     for (auto &entry : observedPeers) {
-        if (entry.channel != activeChannel || !entry.lastActionLength ||
+        const bool relevantChannel = entry.channel == activeChannel ||
+            (entry.channel && entry.channel != infraChannel &&
+             MtkAwdl::visitSocialChannel(entry.channel, lastCompletions.offchan2g));
+        if (!relevantChannel || !entry.lastActionLength ||
             !MtkAwdl::nativeKeepaliveDue(now, entry.lastFrameUS, entry.lastKeepaliveUS,
                                          acks.lastActive(entry.address), entry.lastDataRxUS))
             continue;
@@ -859,8 +883,29 @@ void MtkAWDLInterface::observePeerTiming(const uint8_t *frame, size_t length, ui
         return;
     bool hasSchedule = false;
     const auto &entry = recordPeer(frame, length, channel, rssi, now, hasSchedule);
+    if (entry.frames == 1 && ipv6Enabled) {
+        nextNdpSyncUS = 0;
+        if (announcementTimer)
+            announcementTimer->setTimeoutUS(500);
+    }
     // Keep discovery observations from the visit independent of home-channel calibration.
-    if (visiting) return;
+    if (visiting) {
+        if (activeChannel && channel == activeChannel && hasSchedule) {
+            // Peer just transmitted on the away channel, so it is awake in its AW right now.
+            // Reply promptly with a clock-synchronized PSF + MIF (at most once per EAW).
+            const bool needSyncReply = !visitAnnouncedSynced ||
+                now < visitLastSyncedAnnounceUS ||
+                now - visitLastSyncedAnnounceUS >= MtkAwdl::visitPeriodUS - 10000;
+            if (needSyncReply) {
+                visitLastSyncedAnnounceUS = now;
+                visitAnnouncedSynced = true;
+                if (announcements.psf > now) announcements.psf = now;
+                if (announcements.mi > now) announcements.mi = now;
+                if (announcementTimer) announcementTimer->setTimeoutUS(500);
+            }
+        }
+        return;
+    }
     if (!memcmp(timingPeer, zero, sizeof(timingPeer))) {
         if (autoTimingAllowed() && activeChannel && channel == activeChannel && hasSchedule)
             bindTimingPeer(source, now);
@@ -996,7 +1041,11 @@ void MtkAWDLInterface::refreshChannel(AirportItlwm *controller)
         if (activeChannel != channel) {
             activeChannel = channel;
             setProperty("MtkAwdlActiveChannel", channel, 32);
-            if (visiting && channel) announcements = {};
+            if (visiting && channel) {
+                announcements = {};
+                visitLastSyncedAnnounceUS = 0;
+                visitAnnouncedSynced = false;
+            }
         }
         return;
     }
@@ -1135,7 +1184,9 @@ void MtkAWDLInterface::dispatchAwWindow(OSObject *owner, IOTimerEventSource *sou
     const auto generation = self->syncDisableGeneration;
     uint8_t slots[sizeof(self->visitSlots)];
     if (leadTick) memcpy(slots, self->visitSlots, sizeof(slots));
-    const bool boost = self->masterIndicationHasAirDropPtr;
+    const bool boost = MtkAwdl::discoveryBoostActive(
+        self->visitSlots, self->infraChannel, self->lastCompletions.offchan2g,
+        self->masterIndicationHasAirDropPtr, self->masterIndicationHasAirDrop);
     IOLockUnlock(self->configurationLock);
     if (leadTick) {
         if (auto *controller = OSDynamicCast(AirportItlwm, self->getProvider()))
@@ -1201,6 +1252,7 @@ void MtkAWDLInterface::announcementTimerFired(OSObject *owner, IOTimerEventSourc
         interface->publishWindowState(now);
         interface->publishCompletions(controller);
         now = clockUS();
+        interface->syncInterfaceDataStats(now);
         interface->syncNeighbors(now);
         interface->drainDataCompletions();
         now = clockUS();
@@ -1268,23 +1320,44 @@ void MtkAWDLInterface::sendAnnouncement(AirportItlwm *controller, uint64_t nowUS
         announcementEpochUS = nowUS;
     MtkAwdl::AnnouncementTiming timing;
     timing.localEpochUS = announcementEpochUS;
-    const PeerObservation *latestSync = nullptr;
-    for (const auto &entry : observedPeers) {
-        if (!entry.frames || memcmp(entry.address, timingPeer, sizeof(timingPeer)))
-            continue;
-        if (entry.election.heardUS && (!timing.peer || entry.election.heardUS > timing.peer->heardUS))
-            timing.peer = &entry.election;
-        if (!entry.lastScheduleUS)
-            continue;
-        if (!latestSync || entry.lastScheduleUS > latestSync->lastScheduleUS)
-            latestSync = &entry;
-        if (!visiting && entry.channel == activeChannel && entry.lastScheduleUS == peerSchedule.heardUS) {
-            timing.clock = &peerSchedule;
-            timing.sync = &entry.sync;
+    if (visiting) {
+        const auto *awayPeer = MtkAwdl::selectVisitAnnouncementPeer(
+            observedPeers, activeChannel, source, lastCompletions.awayAck, heldVisit,
+            nowUS, ItlAWDL::kPeerScheduleStaleUS);
+        if (awayPeer) {
+            if (awayPeer->election.heardUS && nowUS >= awayPeer->election.heardUS &&
+                nowUS - awayPeer->election.heardUS < ItlAWDL::kPeerScheduleStaleUS)
+                timing.peer = &awayPeer->election;
+            if (awayPeer->lastScheduleUS && nowUS >= awayPeer->lastScheduleUS &&
+                nowUS - awayPeer->lastScheduleUS < ItlAWDL::kPeerScheduleStaleUS) {
+                visitSchedule.reset();
+                visitSchedule.note(awayPeer->sync, awayPeer->lastScheduleUS, activeChannel);
+                timing.clock = &visitSchedule;
+                timing.sync = &awayPeer->sync;
+            }
         }
+    } else {
+        const PeerObservation *latestSync = nullptr;
+        for (const auto &entry : observedPeers) {
+            if (!entry.frames || memcmp(entry.address, timingPeer, sizeof(timingPeer)))
+                continue;
+            if (entry.election.heardUS && (!timing.peer || entry.election.heardUS > timing.peer->heardUS))
+                timing.peer = &entry.election;
+            if (!entry.lastScheduleUS)
+                continue;
+            if (!latestSync || entry.lastScheduleUS > latestSync->lastScheduleUS)
+                latestSync = &entry;
+            if (entry.channel == activeChannel && entry.lastScheduleUS == peerSchedule.heardUS) {
+                timing.clock = &peerSchedule;
+                timing.sync = &entry.sync;
+            }
+        }
+        if (!timing.sync && latestSync)
+            timing.sync = &latestSync->sync;
     }
-    if (!timing.sync && latestSync)
-        timing.sync = &latestSync->sync;
+    const bool awayAirDropBoost = visiting &&
+        MtkAwdl::discoveryBoostActive(visitSlots, infraChannel, lastCompletions.offchan2g,
+                                      masterIndicationHasAirDropPtr, masterIndicationHasAirDrop);
     MtkAwdl::AdvertisedElection advertised;
     const bool ready = request.enabled && nativeLength;
     const bool built = ready && MtkAwdl::buildAnnouncement(source, activeChannel, announcementSequence, nowUS,
@@ -1310,6 +1383,12 @@ void MtkAWDLInterface::sendAnnouncement(AirportItlwm *controller, uint64_t nowUS
     const IOReturn result = built ? controller->transmitAwdlAnnouncement(
         announcementFrame, length, kind, activeChannel) : kIOReturnBadArgument;
     announcements.attempted(useMI, nowUS, result == kIOReturnBusy);
+    if (result == kIOReturnSuccess && awayAirDropBoost && useMI)
+        announcements.defer(true, nowUS, MtkAwdl::visitPeriodUS);
+    if (result == kIOReturnSuccess && visiting && timing.clock) {
+        visitLastSyncedAnnounceUS = nowUS;
+        visitAnnouncedSynced = true;
+    }
     const uint32_t attempt = ++announcementAttempts;
     if (result == kIOReturnSuccess) {
         ++announcementsQueued;
@@ -1551,7 +1630,9 @@ bool MtkAWDLInterface::serviceVisitPlan(AirportItlwm *controller)
     configuration.readSyncEnabled(&request);
     uint8_t slots[sizeof(visitSlots)];
     memcpy(slots, visitSlots, sizeof(slots));
-    const bool boost = masterIndicationHasAirDropPtr;
+    const bool boost = MtkAwdl::discoveryBoostActive(
+        slots, infraChannel, lastCompletions.offchan2g,
+        masterIndicationHasAirDropPtr, masterIndicationHasAirDrop);
     IOLockUnlock(configurationLock);
     submitVisitPlan(controller, request.enabled && !windowStopping ? slots : nullptr, boost, clockUS());
     return request.enabled;
@@ -1641,6 +1722,50 @@ IOReturn MtkAWDLInterface::enableIPv6(AirportItlwm *controller)
     nextNdpSyncUS = 0;
     syncNeighbors(clockUS());
     return kIOReturnSuccess;
+}
+
+void MtkAWDLInterface::syncInterfaceDataStats(uint64_t nowUS)
+{
+    if (!nativeStarted || !workLoop || !workLoop->inGate() || isInactive())
+        return;
+    if (lastInterfaceStatsSyncUS && nowUS >= lastInterfaceStatsSyncUS &&
+        nowUS - lastInterfaceStatsSyncUS < 100000ULL)
+        return;
+    const uint64_t txUcast = lastCompletions.unicastReportedSent;
+    const uint64_t txMcast = dataTxQueued > dataAckQueued ? uint64_t(dataTxQueued - dataAckQueued) : 0;
+    const uint64_t rxUcast = dataRxDeliveredUnicast;
+    const uint64_t rxMcast = dataRxMulticast;
+    if (txUcast == reportedTxUnicast && txMcast == reportedTxMulticast &&
+        rxUcast == reportedRxUnicast && rxMcast == reportedRxMulticast)
+        return;
+    struct AwdlInterfaceDataStats {
+        uint32_t version;
+        uint32_t reserved0;
+        uint64_t txUnicast;
+        uint64_t txMulticast;
+        uint64_t rxUnicast;
+        uint64_t rxMulticast;
+        uint8_t tail[0x680 - 0x28];
+    };
+    static_assert(sizeof(AwdlInterfaceDataStats) == sizeof(interfaceDataStatsBuf) &&
+        __builtin_offsetof(AwdlInterfaceDataStats, txUnicast) == 0x08 &&
+        __builtin_offsetof(AwdlInterfaceDataStats, txMulticast) == 0x10 &&
+        __builtin_offsetof(AwdlInterfaceDataStats, rxUnicast) == 0x18 &&
+        __builtin_offsetof(AwdlInterfaceDataStats, rxMulticast) == 0x20,
+        "Tahoe apple80211_data_path_interface_stats layout");
+    memset(interfaceDataStatsBuf, 0, sizeof(interfaceDataStatsBuf));
+    auto *stats = reinterpret_cast<AwdlInterfaceDataStats *>(interfaceDataStatsBuf);
+    stats->version = APPLE80211_VERSION;
+    stats->txUnicast = txUcast;
+    stats->txMulticast = txMcast;
+    stats->rxUnicast = rxUcast;
+    stats->rxMulticast = rxMcast;
+    (void)nativeUpdateInterfaceDataStats(this, stats);
+    reportedTxUnicast = txUcast;
+    reportedTxMulticast = txMcast;
+    reportedRxUnicast = rxUcast;
+    reportedRxMulticast = rxMcast;
+    lastInterfaceStatsSyncUS = nowUS;
 }
 
 void MtkAWDLInterface::syncNeighbors(uint64_t nowUS)
@@ -2016,7 +2141,13 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel)
     if (fromTimingPeer)
         dataProbe.lastRxUS = rxUS;
     if (!(destination[0] & 1)) {
+        const bool wasRecent = dataActivity.recent(view.source, rxUS);
         dataActivity.note(view.source, rxUS);
+        if (!wasRecent) {
+            nextNdpSyncUS = 0;
+            if (announcementTimer)
+                announcementTimer->setTimeoutUS(500);
+        }
         for (auto &entry : observedPeers) {
             if (entry.channel == channel && !memcmp(entry.address, view.source, 6)) {
                 entry.lastDataRxUS = rxUS;
@@ -2060,6 +2191,8 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel)
         }
         if (result == kIOReturnSuccess) {
             ++dataRxDelivered;
+            if (!(destination[0] & 1))
+                ++dataRxDeliveredUnicast;
             if (dataRxDelivered == 1)
                 IOLog("MTK AWDL: first IPv6 packet delivered to awdl0 (%u bytes)\n", wanted);
             if (dataRxDelivered <= 8 || !(dataRxDelivered % 512))

@@ -72,6 +72,7 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
     IOTimerEventSource timer, *awWindowTimer = &timer;
     void postAwEnd();
     bool masterIndicationHasAirDropPtr = true;
+    bool masterIndicationHasAirDrop = false;
     void submitVisitPlan(AirportItlwm *, const uint8_t *, bool, uint64_t);
     bool serviceVisitPlan(AirportItlwm *);
     uint64_t nextPeerVisitUS = 0;
@@ -154,6 +155,15 @@ static void visitIntent() {
     assert(submit() && !i.controller.intent.peer.mask);
     i.lastCompletions.awayAck = {{0,0,0,0,0,2},149,fakeNow};
     assert(submit() && i.controller.intent.peer.mask == 2);
+    // TLV 35 AirDrop availability or active discovery/data channel sequence (>=4 social slots) also boosts discovery.
+    i.masterIndicationHasAirDrop = true;
+    assert(submit() && i.controller.intent.discoveryBoost);
+    i.masterIndicationHasAirDrop = false;
+    assert(submit() && !i.controller.intent.discoveryBoost);
+    i.visitSlots[0] = i.visitSlots[1] = i.visitSlots[9] = 149; // 4 total social slots (0,1,2,9)
+    assert(submit() && i.controller.intent.discoveryBoost);
+    i.visitSlots[0] = i.visitSlots[1] = i.visitSlots[9] = 0;
+    assert(submit() && !i.controller.intent.discoveryBoost);
     i.configuration.enabled = false;
     assert(!submit() && !i.controller.sync && !i.nextPeerVisitUS && !i.heldVisit.timeUS);
 }

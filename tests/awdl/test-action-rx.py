@@ -30,6 +30,8 @@ constexpr int kIOReturnSuccess = 0;
 
 struct MtkAWDLInterface {
     uint32_t activeChannel = 157;
+    uint8_t infraChannel = 157;
+    struct { bool offchan2g = false; } lastCompletions;
     bool nativeStarted = true;
     int lock = 0, *configurationLock = &lock;
     struct {
@@ -53,8 +55,9 @@ struct MtkAWDLInterface {
     void setProperty(const char *key, uint32_t value, unsigned bits) {
         assert(!strcmp(key, "MtkAwdlNativeKeepalives") && value == nativeKeepalives && bits == 32);
     }
+    uint32_t expectedChannel = 157;
     int submitNativeAction(AirportItlwm *, const uint8_t *frame, size_t length, uint32_t channel, int32_t rssi) {
-        assert(channel == 157 && rssi == -39);
+        assert(channel == expectedChannel && rssi == -39);
         ++submitted;
         memcpy(lastSubmission, frame, length);
         return accepts ? kIOReturnSuccess : 1;
@@ -123,6 +126,16 @@ void testNativeKeepalives()
     iface.serviceNativeKeepalives(nullptr, second + nativeKeepaliveIntervalUS - 1, acks);
     assert(iface.nativeKeepalives == 2); // RX at exactly the expiry boundary cannot sustain the peer.
     assert(!nativeKeepaliveDue(first, first - 1, 0, first - 1, 0)); // Real Actions reset the delay.
+    // An active off-channel social peer (e.g. ch 149 while on home ch 157) still gets native keepalives.
+    entry.channel = 149;
+    entry.lastKeepaliveUS = 0;
+    entry.lastDataRxUS = second + nativeKeepaliveIntervalUS - 10;
+    iface.activeChannel = 157;
+    iface.expectedChannel = 149;
+    iface.serviceNativeKeepalives(nullptr, second + nativeKeepaliveIntervalUS, acks);
+    assert(iface.nativeKeepalives == 3);
+    entry.channel = 157;
+    iface.expectedChannel = 157;
 
     uint8_t result[nativeKeepaliveActionMax];
     assert(refreshNativeAction(original, entry.lastActionLength, 54 * 1024ULL + 17, 3,

@@ -141,6 +141,7 @@ private:
     void syncHardwareMac(AirportItlwm *);
     void syncIPv6State(AirportItlwm *);
     void syncNeighbors(uint64_t nowUS);
+    void syncInterfaceDataStats(uint64_t nowUS);
     void serviceData(AirportItlwm *, uint64_t now);
     void drainDataCompletions();
     void resumeTxQueueIfNeeded();
@@ -186,7 +187,17 @@ private:
     uint32_t dataRxMulticast = 0;
     uint32_t dataRxParseFail = 0;
     uint32_t dataRxDelivered = 0;
+    uint32_t dataRxDeliveredUnicast = 0;
+    uint64_t lastInterfaceStatsSyncUS = 0;
+    uint64_t reportedTxUnicast = 0;
+    uint64_t reportedTxMulticast = 0;
+    uint64_t reportedRxUnicast = 0;
+    uint64_t reportedRxMulticast = 0;
+    uint8_t interfaceDataStatsBuf[0x680] = {};
     ItlAWDL::PeerSchedule peerSchedule = {};
+    ItlAWDL::PeerSchedule visitSchedule = {};
+    uint64_t visitLastSyncedAnnounceUS = 0;
+    bool visitAnnouncedSynced = false;
     struct PeerObservation {
         uint8_t address[6] = {};
         uint32_t channel = 0;
@@ -250,6 +261,7 @@ private:
     uint64_t serviceRecordsReceived = 0;
     uint32_t masterIndicationLength = 0;
     bool masterIndicationHasAirDropPtr = false;
+    bool masterIndicationHasAirDrop = false;
     uint8_t masterIndication[MtkAwdl::masterIndicationMax] = {};
     uint8_t masterIndicationSnapshot[MtkAwdl::masterIndicationMax] = {};
     MtkAwdl::AnnouncementCompletions lastCompletions;
