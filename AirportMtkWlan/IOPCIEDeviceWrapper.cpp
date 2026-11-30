@@ -149,6 +149,17 @@ stop(IOService *provider)
     super::stop(provider);
 }
 
+void IOPCIEDeviceWrapper::
+systemWillShutdown(IOOptionBits specifier)
+{
+    XYLog("%s specifier=0x%x\n", __PRETTY_FUNCTION__, (unsigned)specifier);
+    if (logTimer) {
+        logTimer->cancelTimeout();
+        logTimer->disable();
+    }
+    super::systemWillShutdown(specifier);
+}
+
 IOReturn IOPCIEDeviceWrapper::
 setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
 {

@@ -92,6 +92,8 @@ public:
     virtual IOService* probe(IOService* provider, SInt32* score) override;
     virtual bool start(IOService *provider) override;
     virtual void stop(IOService *provider) override;
+    virtual void systemWillShutdown(IOOptionBits specifier) override;
+    static IOReturn systemWillShutdownQuiesceGated(OSObject *owner, void *arg0, void *arg1, void *arg2, void *arg3);
     virtual IOReturn setProperties(OSObject *properties) override;
     virtual IOReturn enable(IO80211SkywalkInterface *netif) AIRPORT_LEGACY_OVERRIDE;
     virtual IOReturn disable(IO80211SkywalkInterface *netif) AIRPORT_LEGACY_OVERRIDE;
@@ -315,6 +317,7 @@ public:
     UInt8 pmPCICapPtr;
     bool magicPacketEnabled;
     bool magicPacketSupported;
+    volatile bool fSystemShuttingDown;
     
     //AWDL
     uint8_t *syncFrameTemplate;

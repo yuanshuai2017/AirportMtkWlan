@@ -64,6 +64,7 @@ public:
     void suspend() override;
     void resume() override;
     IOReturn systemPower(bool suspend);
+    void systemShutdown(bool isRestart);
     void systemPowerStats(uint32_t out[9]);
     IOReturn setCountryCode(const char *cc) override;
     IOReturn setMulticastList(IOEthernetAddress *addr, int count) override;

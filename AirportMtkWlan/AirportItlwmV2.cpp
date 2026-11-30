@@ -16,6 +16,8 @@
 #include "AirportItlwmSkywalkInterface.hpp"
 #include "CountryLocale.hpp"
 #include "IOPCIEDeviceWrapper.hpp"
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/IOPowerConnection.h>
 #include <HAL/MtkNvramHelper.hpp>
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
 #include <HAL/MtkAwdlDiagnostics.hpp>
@@ -483,6 +485,8 @@ eventHandler(struct ieee80211com *ic, int msgCode, void *data)
 IOReturn AirportItlwm::halDebugPollGated(OSObject *owner, void *, void *, void *, void *)
 {
     auto self = static_cast<AirportItlwm *>(owner);
+    if (__atomic_load_n(&self->fSystemShuttingDown, __ATOMIC_ACQUIRE))
+        return kIOReturnSuccess;
     if (self->fHalService) {
         struct ieee80211com *ic = self->fHalService->get80211Controller();
         if (ic && ic->ic_ac.ac_if.if_watchdog)
@@ -561,6 +565,7 @@ bool AirportItlwm::init(OSDictionary *properties)
         ret = false;
 #endif
     power_state = 0;
+    fSystemShuttingDown = false;
     memset(geo_location_cc, 0, sizeof(geo_location_cc));
     return ret;
 }
@@ -717,13 +722,17 @@ bool AirportItlwm::start(IOService *provider)
         return false;
     }
     pciNub->setBusMasterEnable(true);
-    pciNub->setIOEnable(true);
     pciNub->setMemoryEnable(true);
-    pciNub->configWrite8(0x41, 0);
-    if (pciNub->requestPowerDomainState(kIOPMPowerOn,
-                                        (IOPowerConnection *) getParentEntry(gIOPowerPlane), IOPMLowestState) != IOPMNoErr) {
-        super::stop(provider);
-        return false;
+    {
+        IOPowerConnection *pciPowerConn = OSDynamicCast(IOPowerConnection,
+            provider ? provider->getParentEntry(gIOPowerPlane) : NULL);
+        if (!pciPowerConn)
+            pciPowerConn = OSDynamicCast(IOPowerConnection, getParentEntry(gIOPowerPlane));
+        if (pciPowerConn &&
+            pciNub->requestPowerDomainState(kIOPMPowerOn, pciPowerConn, IOPMLowestState) != IOPMNoErr) {
+            super::stop(provider);
+            return false;
+        }
     }
     if (initPCIPowerManagment(pciNub) == false) {
         super::stop(provider);
@@ -976,6 +985,81 @@ void AirportItlwm::stop(IOService *provider)
     detachInterface(fNetIf, true);
     OSSafeReleaseNULL(fNetIf);
     releaseAll();
+}
+
+IOReturn AirportItlwm::systemWillShutdownQuiesceGated(OSObject *owner, void *, void *, void *, void *)
+{
+    AirportItlwm *self = static_cast<AirportItlwm *>(owner);
+    if (self->roleTimer) {
+        self->roleTimer->cancelTimeout();
+        self->roleTimer->disable();
+    }
+    if (self->scanSource) {
+        self->scanSource->cancelTimeout();
+        self->scanSource->disable();
+    }
+    self->disableAdapter(self->bsdInterface);
+    return kIOReturnSuccess;
+}
+
+void AirportItlwm::systemWillShutdown(IOOptionBits specifier)
+{
+    const bool isRestart = (specifier == kIOMessageSystemWillRestart);
+    XYLog("%s specifier=0x%x restart=%d\n", __PRETTY_FUNCTION__, (unsigned)specifier, isRestart ? 1 : 0);
+
+    if (specifier == kIOMessageSystemWillRestart || specifier == kIOMessageSystemWillPowerOff) {
+        __atomic_store_n(&fSystemShuttingDown, true, __ATOMIC_RELEASE);
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_26_0
+        if (awdlRegistrationLock) {
+            IOLockLock(awdlRegistrationLock);
+            awdlStopping = true;
+            __atomic_store_n(&mtk_awdl_diagnostics_armed, 0, __ATOMIC_RELEASE);
+            IOLockUnlock(awdlRegistrationLock);
+        }
+#endif
+        if (watchdogTimer) {
+            watchdogTimer->cancelTimeout();
+            watchdogTimer->disable();
+        }
+        /*
+         * Step 1: Stop the network adapter cleanly on the command gate while
+         * interrupts are still alive (DEAUTH AP, AWDL/BSS/STA/OMAC teardown).
+         */
+        if (_fCommandGate) {
+            _fCommandGate->runAction(systemWillShutdownQuiesceGated);
+        } else {
+            disableAdapter(bsdInterface);
+        }
+        /*
+         * Step 2: Run hardware shutdown outside _fCommandGate so taskq_quiesce
+         * cannot deadlock with tasks that sleep on _fCommandGate. This force-
+         * disables WFDMA, resets WFSYS to clean ROM state, masks interrupts,
+         * and never hands the chip back into S3 HIF_SUSPEND / FW_OWN.
+         */
+        if (auto *hal = OSDynamicCast(MtkMwx, fHalService)) {
+            hal->systemShutdown(isRestart);
+        }
+        /*
+         * Step 3: On warm restart, keep the MT7922 in PCIe D0 instead of
+         * letting IOPCIFamily transition it into D3hot right before soft CPU
+         * reset. On platforms that do not drop 3.3V across warm reboot, D3hot
+         * + asleep firmware can prevent IOPCIFamily from powering WLAN@0 back
+         * on after restart.
+         */
+        if (isRestart && pciNub) {
+            pciNub->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+            if (pmPCICapPtr) {
+                UInt16 pmcsr = pciNub->configRead16((UInt8)(pmPCICapPtr + 4));
+                if (pmcsr != 0xffffU && ((pmcsr & 0x0003U) != 0 || (pmcsr & 0x8100U) != 0)) {
+                    pciNub->configWrite16((UInt8)(pmPCICapPtr + 4),
+                                          (UInt16)((pmcsr & ~(0x0003U | 0x0100U)) | 0x8000U));
+                    IOSleep(10);
+                }
+            }
+        }
+    }
+
+    super::systemWillShutdown(specifier);
 }
 
 void AirportItlwm::free()
@@ -1867,6 +1951,8 @@ IOReturn AirportItlwm::
 setPOWER(OSObject *object,
                          struct apple80211_power_data *pd)
 {
+    if (__atomic_load_n(&fSystemShuttingDown, __ATOMIC_ACQUIRE))
+        return kIOReturnSuccess;
 #ifdef AIRPORT_WCL
     if (!pd)
         return kIOReturnError;
@@ -2019,8 +2105,12 @@ bool AirportItlwm::initPCIPowerManagment(IOPCIDevice *provider)
         UInt16 pciPMCReg = provider->configRead32( pmPCICapPtr ) >> 16;
         if (pciPMCReg & kPCIPMCPMESupportFromD3Cold)
             magicPacketSupported = true;
-        provider->configWrite16((pmPCICapPtr + 4), 0x8000 );
-        IOSleep(10);
+        UInt16 pmcsr = provider->configRead16((UInt8)(pmPCICapPtr + 4));
+        if (pmcsr != 0xffffU) {
+            provider->configWrite16((UInt8)(pmPCICapPtr + 4),
+                                    (UInt16)((pmcsr & ~(0x0003U | 0x0100U)) | 0x8000U));
+            IOSleep(10);
+        }
     }
     return true;
 }
@@ -2047,6 +2137,10 @@ IOReturn AirportItlwm::setPowerState(unsigned long powerStateOrdinal, IOService 
 {
     IOReturn result = IOPMAckImplied;
 
+    if (__atomic_load_n(&fSystemShuttingDown, __ATOMIC_ACQUIRE)) {
+        pmPowerState = (UInt32)powerStateOrdinal;
+        return IOPMAckImplied;
+    }
     if (pmPowerState == powerStateOrdinal)
         return result;
     switch (powerStateOrdinal) {
@@ -2153,6 +2247,11 @@ void AirportItlwm::setPowerStateOff()
 {
     XYLog("%s\n", __FUNCTION__);
     pmPowerState = kPowerStateOff;
+    if (__atomic_load_n(&fSystemShuttingDown, __ATOMIC_ACQUIRE)) {
+        if (pmPolicyMaker)
+            pmPolicyMaker->acknowledgeSetPowerState();
+        return;
+    }
     disableAdapter(bsdInterface);
     if (auto *hal = OSDynamicCast(MtkMwx, fHalService)) {
         IOReturn status = hal->systemPower(true);
@@ -2169,6 +2268,11 @@ void AirportItlwm::setPowerStateOn()
 {
     XYLog("%s\n", __FUNCTION__);
     pmPowerState = kPowerStateOn;
+    if (__atomic_load_n(&fSystemShuttingDown, __ATOMIC_ACQUIRE)) {
+        if (pmPolicyMaker)
+            pmPolicyMaker->acknowledgeSetPowerState();
+        return;
+    }
     if (auto *hal = OSDynamicCast(MtkMwx, fHalService)) {
         IOReturn status = hal->systemPower(false);
         setProperty("MTKWakeResumeStatus", static_cast<uint64_t>(status), 32);
